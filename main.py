@@ -1,99 +1,194 @@
-import torch
-from fastapi import FastAPI, UploadFile, File
-from openchemie import OpenChemIE
-from molscribe import MolScribe
-from huggingface_hub import hf_hub_download
-import tempfile
 import logging
+import math
 import os
-from utils import _clean_reaction_entities, _clean_molecule_data
+import tempfile
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from typing import Annotated, Any
+
+import httpx
 import numpy as np
-import cv2
-import base64
+from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse
-from docking.docking_tools import run_docking
+
+from utils import _clean_molecule_data, _clean_reaction_entities
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None  # type: ignore[assignment]
+
+try:
+    from huggingface_hub import hf_hub_download
+except ImportError:
+    hf_hub_download = None  # type: ignore[assignment]
+
+try:
+    from molscribe import MolScribe
+except ImportError:
+    MolScribe = None  # type: ignore[assignment]
+
+try:
+    from openchemie import OpenChemIE
+except ImportError:
+    OpenChemIE = None  # type: ignore[assignment]
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-molscribe_model = None
-openchemie_model = None
-app = FastAPI()
+DEFAULT_DOCKING_PROXY_TIMEOUT = 180.0
+
+molscribe_model: Any = None
+openchemie_model: Any = None
+
+
+def load_models() -> None:
+    """Load MolScribe and OpenChemIE OCR models into module globals."""
+    global molscribe_model, openchemie_model
+
+    if hf_hub_download is None:
+        from huggingface_hub import hf_hub_download as _hf_hub_download
+    else:
+        _hf_hub_download = hf_hub_download
+
+    if MolScribe is None:
+        from molscribe import MolScribe as _MolScribe
+    else:
+        _MolScribe = MolScribe
+
+    if OpenChemIE is None:
+        from openchemie import OpenChemIE as _OpenChemIE
+    else:
+        _OpenChemIE = OpenChemIE
+
+    # device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cpu"
+    logger.info("Using %s device", device)
+    molscribe_ckpt_path = _hf_hub_download(
+        repo_id="yujieq/MolScribe",
+        filename="swin_base_char_aux_1m.pth",
+    )
+    molscribe_model = _MolScribe(molscribe_ckpt_path, device=device)
+    openchemie_model = _OpenChemIE(device=device)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    load_models()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+def _get_docking_service_url() -> str:
+    return os.getenv("DOCKING_SERVICE_URL", "").strip()
+
+
+def _get_docking_proxy_timeout() -> float:
+    raw = os.getenv("DOCKING_PROXY_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_DOCKING_PROXY_TIMEOUT
+    try:
+        timeout = float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid DOCKING_PROXY_TIMEOUT=%r; falling back to %.1fs",
+            raw,
+            DEFAULT_DOCKING_PROXY_TIMEOUT,
+        )
+        return DEFAULT_DOCKING_PROXY_TIMEOUT
+    if not math.isfinite(timeout) or timeout <= 0:
+        logger.warning(
+            "Non-positive DOCKING_PROXY_TIMEOUT=%r; falling back to %.1fs",
+            raw,
+            DEFAULT_DOCKING_PROXY_TIMEOUT,
+        )
+        return DEFAULT_DOCKING_PROXY_TIMEOUT
+    return timeout
 
 
 @app.get("/")
-def index():
+def index() -> dict[str, str]:
     return {"response": "Chemical tools"}
 
 
-@app.on_event("startup")
-def load_models():
-    global molscribe_model
-    global openchemie_model
-    # device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    device = 'cpu'
-    logging.info(f"Using {device} device")
-    molscribe_ckpt_path = hf_hub_download(repo_id='yujieq/MolScribe', filename='swin_base_char_aux_1m.pth')
-    molscribe_model = MolScribe(molscribe_ckpt_path, device=device)
-    openchemie_model = OpenChemIE(device=device)
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "openchemie_ocr",
+        "models_loaded": bool(molscribe_model and openchemie_model),
+        "docking_proxy_configured": bool(_get_docking_service_url()),
+    }
 
 
 @app.post("/extract_reactions_from_pdf/")
-async def extract_reactions_from_pdf(pdf_file: UploadFile = File(...)):
+async def extract_reactions_from_pdf(
+    pdf_file: Annotated[UploadFile, File(...)],
+) -> JSONResponse:
     """Extracts reactions from a PDF file."""
     try:
-        if not pdf_file.filename.lower().endswith(".pdf"):
+        if not pdf_file.filename or not pdf_file.filename.lower().endswith(".pdf"):
             return JSONResponse(
                 status_code=400,
                 content={
                     "success": False,
                     "message": "Invalid file type",
                     "data": None,
-                    "error": "File must be a PDF"
-                }
+                    "error": "File must be a PDF",
+                },
             )
-        
+
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(await pdf_file.read())
             tmp_path = tmp.name
-        
-        figure_results = openchemie_model.extract_reactions_from_figures_in_pdf(tmp_path)
-        for figure in figure_results:
-            for reaction in figure.get('reactions', []):
-                _clean_reaction_entities(reaction.get('reactants', []))
-                _clean_reaction_entities(reaction.get('conditions', []))
-                _clean_reaction_entities(reaction.get('products', []))
-            figure.pop('figure', None)
-        figure_results = [figure for figure in figure_results if len(figure.get('reactions', [])) > 0]
-        
+
         try:
-            os.unlink(tmp_path)
-        except:
-            pass
-        
+            figure_results = openchemie_model.extract_reactions_from_figures_in_pdf(
+                tmp_path
+            )
+            for figure in figure_results:
+                for reaction in figure.get("reactions", []):
+                    _clean_reaction_entities(reaction.get("reactants", []))
+                    _clean_reaction_entities(reaction.get("conditions", []))
+                    _clean_reaction_entities(reaction.get("products", []))
+                figure.pop("figure", None)
+            figure_results = [
+                figure
+                for figure in figure_results
+                if len(figure.get("reactions", [])) > 0
+            ]
+        finally:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+
         return JSONResponse(
             status_code=200,
             content={
                 "success": True,
                 "message": f"Extracted {len(figure_results)} figure(s) with reactions",
                 "data": figure_results,
-                "error": None
-            }
+                "error": None,
+            },
         )
-    except Exception as e:
-        logging.error(f"Error extracting reactions from PDF: {str(e)}", exc_info=True)
+    except Exception as exc:
+        logger.exception("Error extracting reactions from PDF")
         return JSONResponse(
             status_code=500,
             content={
                 "success": False,
                 "message": "Failed to extract reactions from PDF",
                 "data": None,
-                "error": str(e)
-            }
+                "error": str(exc),
+            },
         )
 
 
 @app.post("/extract_reactions_from_figure/")
-async def extract_reactions_from_figure(image: UploadFile = File(...)):
+async def extract_reactions_from_figure(
+    image: Annotated[UploadFile, File(...)],
+) -> JSONResponse:
     """Extracts reactions from an image file."""
     try:
         contents = await image.read()
@@ -105,97 +200,106 @@ async def extract_reactions_from_figure(image: UploadFile = File(...)):
                     "success": False,
                     "message": "Failed to decode image",
                     "data": None,
-                    "error": "Invalid image format or corrupted file"
-                }
+                    "error": "Invalid image format or corrupted file",
+                },
             )
-        
+
         figure_results = openchemie_model.extract_reactions_from_figures([image_array])
         for figure in figure_results:
-            for reaction in figure.get('reactions', []):
-                _clean_reaction_entities(reaction.get('reactants', []))
-                _clean_reaction_entities(reaction.get('conditions', []))
-                _clean_reaction_entities(reaction.get('products', []))
-            figure.pop('figure', None)
-        figure_results = [figure for figure in figure_results if len(figure.get('reactions', [])) > 0]
-        
+            for reaction in figure.get("reactions", []):
+                _clean_reaction_entities(reaction.get("reactants", []))
+                _clean_reaction_entities(reaction.get("conditions", []))
+                _clean_reaction_entities(reaction.get("products", []))
+            figure.pop("figure", None)
+        figure_results = [
+            figure for figure in figure_results if len(figure.get("reactions", [])) > 0
+        ]
+
         return JSONResponse(
             status_code=200,
             content={
                 "success": True,
                 "message": f"Extracted {len(figure_results)} figure(s) with reactions",
                 "data": figure_results,
-                "error": None
-            }
+                "error": None,
+            },
         )
-    except Exception as e:
-        logging.error(f"Error extracting reactions from figure: {str(e)}", exc_info=True)
+    except Exception as exc:
+        logger.exception("Error extracting reactions from figure")
         return JSONResponse(
             status_code=500,
             content={
                 "success": False,
                 "message": "Failed to extract reactions from figure",
                 "data": None,
-                "error": str(e)
-            }
+                "error": str(exc),
+            },
         )
 
 
 @app.post("/extract_molecules_from_pdf/")
-async def extract_molecules_from_pdf(pdf_file: UploadFile = File(...)):
+async def extract_molecules_from_pdf(
+    pdf_file: Annotated[UploadFile, File(...)],
+) -> JSONResponse:
     """Extracts molecules with identifiers from a PDF file."""
     try:
-        if not pdf_file.filename.lower().endswith(".pdf"):
+        if not pdf_file.filename or not pdf_file.filename.lower().endswith(".pdf"):
             return JSONResponse(
                 status_code=400,
                 content={
                     "success": False,
                     "message": "Invalid file type",
                     "data": None,
-                    "error": "File must be a PDF"
-                }
+                    "error": "File must be a PDF",
+                },
             )
-        
+
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(await pdf_file.read())
             tmp_path = tmp.name
-        
-        figure_results = openchemie_model.extract_molecule_corefs_from_figures_in_pdf(tmp_path)
-        for figure in figure_results:
-            figure['bboxes'] = [
-                _clean_molecule_data(bbox, False)
-                for bbox in figure.get('bboxes', [])
-            ]
-        
+
         try:
-            os.unlink(tmp_path)
-        except:
-            pass
-        
-        total_molecules = sum(len(figure.get('bboxes', [])) for figure in figure_results)
+            figure_results = (
+                openchemie_model.extract_molecule_corefs_from_figures_in_pdf(tmp_path)
+            )
+            for figure in figure_results:
+                figure["bboxes"] = [
+                    _clean_molecule_data(bbox, False)
+                    for bbox in figure.get("bboxes", [])
+                ]
+        finally:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+
+        total_molecules = sum(
+            len(figure.get("bboxes", [])) for figure in figure_results
+        )
         return JSONResponse(
             status_code=200,
             content={
                 "success": True,
                 "message": f"Extracted {total_molecules} molecule(s) from {len(figure_results)} figure(s)",
                 "data": figure_results,
-                "error": None
-            }
+                "error": None,
+            },
         )
-    except Exception as e:
-        logging.error(f"Error extracting molecules from PDF: {str(e)}", exc_info=True)
+    except Exception as exc:
+        logger.exception("Error extracting molecules from PDF")
         return JSONResponse(
             status_code=500,
             content={
                 "success": False,
                 "message": "Failed to extract molecules from PDF",
                 "data": None,
-                "error": str(e)
-            }
+                "error": str(exc),
+            },
         )
 
 
 @app.post("/extract_molecules_from_figure/")
-async def extract_molecules_from_figure(image: UploadFile = File(...)):
+async def extract_molecules_from_figure(
+    image: Annotated[UploadFile, File(...)],
+) -> JSONResponse:
     """Extracts molecules with identifiers from an image file."""
     try:
         contents = await image.read()
@@ -207,58 +311,65 @@ async def extract_molecules_from_figure(image: UploadFile = File(...)):
                     "success": False,
                     "message": "Failed to decode image",
                     "data": None,
-                    "error": "Invalid image format or corrupted file"
-                }
+                    "error": "Invalid image format or corrupted file",
+                },
             )
-        
-        figure_results = openchemie_model.extract_molecule_corefs_from_figures([image_array])
+
+        figure_results = openchemie_model.extract_molecule_corefs_from_figures(
+            [image_array]
+        )
         for figure in figure_results:
-            figure['bboxes'] = [
-                _clean_molecule_data(bbox, False)
-                for bbox in figure.get('bboxes', [])
+            figure["bboxes"] = [
+                _clean_molecule_data(bbox, False) for bbox in figure.get("bboxes", [])
             ]
-        
-        total_molecules = sum(len(figure.get('bboxes', [])) for figure in figure_results)
+
+        total_molecules = sum(
+            len(figure.get("bboxes", [])) for figure in figure_results
+        )
         return JSONResponse(
             status_code=200,
             content={
                 "success": True,
                 "message": f"Extracted {total_molecules} molecule(s) from {len(figure_results)} figure(s)",
                 "data": figure_results,
-                "error": None
-            }
+                "error": None,
+            },
         )
-    except Exception as e:
-        logging.error(f"Error extracting molecules from figure: {str(e)}", exc_info=True)
+    except Exception as exc:
+        logger.exception("Error extracting molecules from figure")
         return JSONResponse(
             status_code=500,
             content={
                 "success": False,
                 "message": "Failed to extract molecules from figure",
                 "data": None,
-                "error": str(e)
-            }
+                "error": str(exc),
+            },
         )
-    
-    
+
+
 @app.post("/convert_image_to_smiles/")
-async def convert_image_to_smiles(image_file: UploadFile = File(...)):
+async def convert_image_to_smiles(
+    image_file: Annotated[UploadFile, File(...)],
+) -> JSONResponse:
     """Convert image to SMILES."""
     try:
-        if not image_file.content_type.startswith('image/'):
+        if not image_file.content_type or not image_file.content_type.startswith(
+            "image/"
+        ):
             return JSONResponse(
                 status_code=400,
                 content={
                     "success": False,
                     "message": "Invalid file type",
                     "data": None,
-                    "error": "File must be an image"
-                }
+                    "error": "File must be an image",
+                },
             )
-        
+
         contents = await image_file.read()
         image_array = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
-        
+
         if image_array is None:
             return JSONResponse(
                 status_code=400,
@@ -266,13 +377,13 @@ async def convert_image_to_smiles(image_file: UploadFile = File(...)):
                     "success": False,
                     "message": "Failed to decode image",
                     "data": None,
-                    "error": "Invalid image format or corrupted file"
-                }
+                    "error": "Invalid image format or corrupted file",
+                },
             )
-        
+
         output = molscribe_model.predict_image(image_array)
         smiles = output.get("smiles", "")
-        
+
         if not smiles:
             return JSONResponse(
                 status_code=200,
@@ -280,65 +391,119 @@ async def convert_image_to_smiles(image_file: UploadFile = File(...)):
                     "success": False,
                     "message": "No SMILES string could be extracted from the image",
                     "data": None,
-                    "error": "Could not recognize molecule in image"
-                }
+                    "error": "Could not recognize molecule in image",
+                },
             )
-        
+
         return JSONResponse(
             status_code=200,
             content={
                 "success": True,
                 "message": "Successfully converted image to SMILES",
                 "data": smiles,
-                "error": None
-            }
+                "error": None,
+            },
         )
-    except Exception as e:
-        logging.error(f"Error converting image to SMILES: {str(e)}", exc_info=True)
+    except Exception as exc:
+        logger.exception("Error converting image to SMILES")
         return JSONResponse(
             status_code=500,
             content={
                 "success": False,
                 "message": "Failed to convert image to SMILES",
                 "data": None,
-                "error": str(e)
-            }
+                "error": str(exc),
+            },
         )
 
 
 @app.post("/docking/")
-async def docking(smiles: str, pdb_id: str):
-    """Docking."""
-    try:
-        result = run_docking(smiles, pdb_id)
-        
-        data = {
-            "affinity": result["affinity"],
-            "visualization": result.get("visualization")
-        }
-    
-        response_data = {
-            "success": result["success"],
-            "message": result["message"],
-            "data": data,
-            "error": result.get("error")
-        }
-        
-        status_code = 200 if result["success"] else 400
-        return JSONResponse(status_code=status_code, content=response_data)
-    
-    except Exception as e:
-        logging.error(f"Error in docking endpoint: {str(e)}", exc_info=True)
+async def docking(
+    request: Request,
+    smiles: str | None = None,
+    pdb_id: str | None = None,
+) -> JSONResponse:
+    """Reverse-proxy docking requests to standalone docking_service."""
+    upstream_base = _get_docking_service_url()
+    if not upstream_base:
         return JSONResponse(
-            status_code=500,
+            status_code=503,
             content={
                 "success": False,
-                "message": "Docking process failed",
+                "message": (
+                    "Docking has been extracted to standalone docking_service; "
+                    "configure DOCKING_SERVICE_URL or call docking_service directly."
+                ),
                 "data": None,
-                "error": str(e)
-            }
+                "error": "DOCKING_SERVICE_URL is not configured",
+                "error_code": "docking_service_unconfigured",
+            },
         )
-    
-    
-    
-    
+
+    target_url = f"{upstream_base.rstrip('/')}/docking/"
+    query_params: list[tuple[str, str]] = list(request.query_params.multi_items())
+    if smiles is not None and not any(k == "smiles" for k, _ in query_params):
+        query_params.append(("smiles", smiles))
+    if pdb_id is not None and not any(k == "pdb_id" for k, _ in query_params):
+        query_params.append(("pdb_id", pdb_id))
+
+    raw_body = await request.body()
+    headers: dict[str, str] = {}
+    if raw_body:
+        headers["content-type"] = request.headers.get(
+            "content-type", "application/json"
+        )
+
+    timeout = _get_docking_proxy_timeout()
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            upstream_response = await client.post(
+                target_url,
+                params=query_params or None,
+                content=raw_body or None,
+                headers=headers or None,
+            )
+    except httpx.TimeoutException as exc:
+        logger.warning("Docking proxy request to %s timed out: %s", target_url, exc)
+        return JSONResponse(
+            status_code=504,
+            content={
+                "success": False,
+                "message": "Docking service request timed out",
+                "data": None,
+                "error": str(exc) or "Upstream docking service timed out",
+                "error_code": "docking_proxy_timeout",
+            },
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("Docking proxy request to %s failed: %s", target_url, exc)
+        return JSONResponse(
+            status_code=502,
+            content={
+                "success": False,
+                "message": "Failed to reach docking service",
+                "data": None,
+                "error": str(exc) or "Upstream docking service error",
+                "error_code": "docking_proxy_error",
+            },
+        )
+
+    try:
+        payload = upstream_response.json()
+    except ValueError:
+        logger.warning(
+            "Docking service returned non-JSON response (status=%s)",
+            upstream_response.status_code,
+        )
+        return JSONResponse(
+            status_code=502,
+            content={
+                "success": False,
+                "message": "Docking service returned an invalid non-JSON response",
+                "data": None,
+                "error": upstream_response.text[:500] or "Non-JSON upstream response",
+                "error_code": "docking_proxy_error",
+            },
+        )
+
+    return JSONResponse(status_code=upstream_response.status_code, content=payload)

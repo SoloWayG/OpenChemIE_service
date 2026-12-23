@@ -3,9 +3,12 @@ services:
     container_name: 'openchemie-service'
     build: .
     ports:
-     - "8000:80"
+      - "8000:80"
+    environment:
+      - DOCKING_SERVICE_URL=${DOCKING_SERVICE_URL:-}
+      - DOCKING_PROXY_TIMEOUT=${DOCKING_PROXY_TIMEOUT:-180.0}
     volumes:
-     - .:/app
+      - .:/app
     deploy:
       resources:
         reservations:
@@ -13,12 +16,61 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+
   retrosynthesis-api:
     container_name: 'retrosynthesis-api'
     build:
       context: ./retrosynthesis
       dockerfile: Dockerfile
     env_file:
-      - ./retrosynthesis/.env-non-dev
+      - path: ./retrosynthesis/.env-non-dev
+        required: false
     restart: unless-stopped
     network_mode: host
+
+  docking-gpu:
+    container_name: 'docking-service-gpu'
+    profiles: ["gpu"]
+    build:
+      context: ./docking_service
+      dockerfile: Dockerfile.gpu
+      args:
+        CUDA_ARCHS: "${CUDA_ARCHS:-70;80;86;89;90;120}"
+    ports:
+      - "${DOCKING_PORT:-8005}:8005"
+    environment:
+      DOCKING_DEFAULT_BACKEND: auto
+      DOCKING_GPU_CONCURRENCY: "${DOCKING_GPU_CONCURRENCY:-1}"
+      DOCKING_CPU_CONCURRENCY: "${DOCKING_CPU_CONCURRENCY:-2}"
+      DOCKING_CPU_THREADS_PER_JOB: "${DOCKING_CPU_THREADS_PER_JOB:-4}"
+      DOCKING_JOB_TIMEOUT_SECONDS: "${DOCKING_JOB_TIMEOUT_SECONDS:-180}"
+    volumes:
+      - docking_cache:/var/cache/docking
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  docking-cpu:
+    container_name: 'docking-service-cpu'
+    profiles: ["cpu"]
+    build:
+      context: ./docking_service
+      dockerfile: Dockerfile.cpu
+    ports:
+      - "${DOCKING_PORT:-8005}:8005"
+    environment:
+      DOCKING_DEFAULT_BACKEND: cpu
+      DOCKING_CPU_CONCURRENCY: "${DOCKING_CPU_CONCURRENCY:-2}"
+      DOCKING_CPU_THREADS_PER_JOB: "${DOCKING_CPU_THREADS_PER_JOB:-4}"
+      DOCKING_JOB_TIMEOUT_SECONDS: "${DOCKING_JOB_TIMEOUT_SECONDS:-180}"
+    volumes:
+      - docking_cache:/var/cache/docking
+    restart: unless-stopped
+
+volumes:
+  docking_cache:

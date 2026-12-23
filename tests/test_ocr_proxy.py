@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import main
+
+
+@pytest.fixture
+def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """Create a TestClient without loading Torch/OpenChemIE weights."""
+    monkeypatch.setattr(main, "molscribe_model", None)
+    monkeypatch.setattr(main, "openchemie_model", None)
+    monkeypatch.delenv("DOCKING_SERVICE_URL", raising=False)
+    monkeypatch.delenv("DOCKING_PROXY_TIMEOUT", raising=False)
+    return TestClient(main.app)
+
+
+def _patch_async_client(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Any,
+    captured_timeouts: list[Any] | None = None,
+) -> None:
+    real_async_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+
+    def _factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        if captured_timeouts is not None:
+            captured_timeouts.append(kwargs.get("timeout"))
+        kwargs["transport"] = transport
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", _factory)
+
+
+def test_health_default_unconfigured(client: TestClient) -> None:
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "status": "ok",
+        "service": "openchemie_ocr",
+        "models_loaded": False,
+        "docking_proxy_configured": False,
+    }
+
+
+def test_health_reflects_models_and_proxy_config(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main, "molscribe_model", object())
+    monkeypatch.setattr(main, "openchemie_model", object())
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking-gpu:8000")
+
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "status": "ok",
+        "service": "openchemie_ocr",
+        "models_loaded": True,
+        "docking_proxy_configured": True,
+    }
+
+
+def test_docking_unconfigured_returns_503(client: TestClient) -> None:
+    resp = client.post("/docking/", params={"smiles": "CCO", "pdb_id": "1hsg"})
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "success": False,
+        "message": (
+            "Docking has been extracted to standalone docking_service; "
+            "configure DOCKING_SERVICE_URL or call docking_service directly."
+        ),
+        "data": None,
+        "error": "DOCKING_SERVICE_URL is not configured",
+        "error_code": "docking_service_unconfigured",
+    }
+
+
+def test_docking_unconfigured_without_query_params_returns_503(
+    client: TestClient,
+) -> None:
+    resp = client.post("/docking/")
+    assert resp.status_code == 503
+    assert resp.json()["error_code"] == "docking_service_unconfigured"
+
+
+def test_docking_proxy_forwards_query_and_json_body(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal:8010/")
+    monkeypatch.setenv("DOCKING_PROXY_TIMEOUT", "42.5")
+
+    captured: dict[str, Any] = {}
+    timeouts: list[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["url"] = str(request.url)
+        captured["params"] = dict(request.url.params)
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        captured["content_type"] = request.headers.get("content-type")
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "message": "Docking completed",
+                "data": {"affinity": -7.4, "visualization": "PGh0bWw+PC9odG1sPg=="},
+                "error": None,
+            },
+        )
+
+    _patch_async_client(monkeypatch, handler, captured_timeouts=timeouts)
+
+    resp = client.post(
+        "/docking/",
+        params={"smiles": "CCO", "pdb_id": "1hsg"},
+        json={"exhaustiveness": 8, "num_modes": 5},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "success": True,
+        "message": "Docking completed",
+        "data": {"affinity": -7.4, "visualization": "PGh0bWw+PC9odG1sPg=="},
+        "error": None,
+    }
+    assert captured["method"] == "POST"
+    assert captured["url"].startswith("http://docking.internal:8010/docking/?")
+    assert captured["params"] == {"smiles": "CCO", "pdb_id": "1hsg"}
+    assert captured["body"] == {"exhaustiveness": 8, "num_modes": 5}
+    assert "application/json" in (captured["content_type"] or "")
+    assert timeouts == [42.5]
+
+
+def test_docking_proxy_forwards_query_only_without_body(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal:8010")
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["params"] = dict(request.url.params)
+        captured["content"] = request.content
+        captured["content_type"] = request.headers.get("content-type")
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "message": "ok",
+                "data": {"affinity": -5.1},
+                "error": None,
+            },
+        )
+
+    _patch_async_client(monkeypatch, handler)
+
+    resp = client.post("/docking/", params={"smiles": "CCO", "pdb_id": "1hsg"})
+    assert resp.status_code == 200
+    assert captured["params"] == {"smiles": "CCO", "pdb_id": "1hsg"}
+    assert captured["content"] == b""
+    assert captured["content_type"] is None
+
+
+def test_docking_proxy_passes_through_upstream_422(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal:8010")
+
+    upstream_error = {
+        "success": False,
+        "message": "Invalid SMILES",
+        "data": None,
+        "error": "RDKit could not parse SMILES",
+        "error_code": "invalid_smiles",
+    }
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json=upstream_error)
+
+    _patch_async_client(monkeypatch, handler)
+
+    resp = client.post("/docking/", params={"smiles": "NOT_A_SMILES", "pdb_id": "1hsg"})
+    assert resp.status_code == 422
+    assert resp.json() == upstream_error
+
+
+def test_docking_proxy_timeout_returns_504(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal:8010")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("upstream timed out", request=request)
+
+    _patch_async_client(monkeypatch, handler)
+
+    resp = client.post("/docking/", params={"smiles": "CCO", "pdb_id": "1hsg"})
+    assert resp.status_code == 504
+    body = resp.json()
+    assert body["success"] is False
+    assert body["data"] is None
+    assert body["error_code"] == "docking_proxy_timeout"
+    assert "upstream timed out" in body["error"]
+
+
+def test_docking_proxy_connect_error_returns_502(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal:8010")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    _patch_async_client(monkeypatch, handler)
+
+    resp = client.post("/docking/", params={"smiles": "CCO", "pdb_id": "1hsg"})
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["success"] is False
+    assert body["data"] is None
+    assert body["error_code"] == "docking_proxy_error"
+    assert "connection refused" in body["error"]
+
+
+def test_docking_proxy_invalid_non_json_upstream_returns_502(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal:8010")
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, text="<html>Bad Gateway</html>")
+
+    _patch_async_client(monkeypatch, handler)
+
+    resp = client.post("/docking/", params={"smiles": "CCO", "pdb_id": "1hsg"})
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["success"] is False
+    assert body["data"] is None
+    assert body["error_code"] == "docking_proxy_error"
+
+
+@pytest.mark.parametrize("raw_timeout", ["not-a-number", "0", "-10", "inf", "nan"])
+def test_docking_proxy_invalid_timeout_falls_back_to_default(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_timeout: str,
+) -> None:
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal:8010")
+    monkeypatch.setenv("DOCKING_PROXY_TIMEOUT", raw_timeout)
+    timeouts: list[Any] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"success": True, "message": "ok", "data": {}, "error": None},
+        )
+
+    _patch_async_client(monkeypatch, handler, captured_timeouts=timeouts)
+
+    resp = client.post("/docking/", params={"smiles": "CCO", "pdb_id": "1hsg"})
+    assert resp.status_code == 200
+    assert timeouts == [main.DEFAULT_DOCKING_PROXY_TIMEOUT]
+
+
+def test_ocr_routes_remain_registered() -> None:
+    paths = {getattr(route, "path", None) for route in main.app.routes}
+    expected = {
+        "/",
+        "/health",
+        "/extract_reactions_from_pdf/",
+        "/extract_reactions_from_figure/",
+        "/extract_molecules_from_pdf/",
+        "/extract_molecules_from_figure/",
+        "/convert_image_to_smiles/",
+        "/docking/",
+    }
+    assert expected.issubset(paths)
