@@ -1,0 +1,787 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import logging
+import os
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import gemmi
+
+from .config import Settings
+from .errors import ReceptorPrepError
+from .rcsb import RawStructure
+from .schemas import ReceptorPrepOptions
+
+logger = logging.getLogger(__name__)
+
+RECEPTOR_CACHE_SCHEMA_VERSION = "v2"
+
+# Standard amino acids + DNA/RNA
+STANDARD_POLYMER_RESIDUES: frozenset[str] = frozenset(
+    {
+        "ALA",
+        "ARG",
+        "ASN",
+        "ASP",
+        "CYS",
+        "GLN",
+        "GLU",
+        "GLY",
+        "HIS",
+        "ILE",
+        "LEU",
+        "LYS",
+        "MET",
+        "PHE",
+        "PRO",
+        "SER",
+        "THR",
+        "TRP",
+        "TYR",
+        "VAL",
+        "HID",
+        "HIE",
+        "HIP",
+        "CYX",
+        "ASH",
+        "GLH",
+        "DA",
+        "DC",
+        "DG",
+        "DT",
+        "A",
+        "C",
+        "G",
+        "U",
+    }
+)
+
+# Modified polymer residues supported natively by Meeko 0.9.0 residue_chem_templates.json
+MEEKO_SUPPORTED_MODIFIED_RESIDUES: frozenset[str] = frozenset({"TPO", "SEP", "PTR"})
+
+# Phosphate hydrogens added by PDBFixer that conflict with Meeko's dianionic pH 7.4 templates
+PHOSPHO_EXCESS_HYDROGENS: frozenset[str] = frozenset({"HOP2", "HOP3"})
+
+# Metal / halogen ions supported by Meeko + Vina/Uni-Dock
+SUPPORTED_IONS: frozenset[str] = frozenset(
+    {"MG", "ZN", "CA", "FE", "MN", "CU", "K", "NA", "CL"}
+)
+
+# Common waters, crystallization buffers, salts, cryoprotectants (excluded as drug-like co-crystal ligands)
+SOLVENT_AND_BUFFER_RESNAMES: frozenset[str] = frozenset(
+    {
+        "HOH",
+        "WAT",
+        "DOD",
+        "H2O",
+        "SO4",
+        "PO4",
+        "NO3",
+        "CO3",
+        "CL",
+        "BR",
+        "IOD",
+        "NA",
+        "K",
+        "CA",
+        "MG",
+        "ZN",
+        "MN",
+        "FE",
+        "CU",
+        "NI",
+        "CO",
+        "CD",
+        "GOL",
+        "EDO",
+        "PEG",
+        "PGE",
+        "1PE",
+        "P6G",
+        "PG4",
+        "MPD",
+        "DMS",
+        "DMSO",
+        "BME",
+        "DTT",
+        "TRS",
+        "MES",
+        "EPE",
+        "HEP",
+        "ACT",
+        "ACY",
+        "FMT",
+        "CIT",
+        "TAR",
+        "SUC",
+        "GLC",
+        "FUC",
+        "MAN",
+        "GAL",
+        "NAG",
+        "NDG",
+        "BMA",
+        "TRE",
+        "MLA",
+        "IMD",
+        "AZI",
+        "SCN",
+        "EOH",
+        "MOH",
+        "IPA",
+        "ACE",
+        "NME",
+        "NH2",
+        "UNX",
+        "UNL",
+        "MSE",
+    }
+)
+
+# Catalytic cofactors commonly retained when keep_cofactors=True
+COMMON_COFACTORS: frozenset[str] = frozenset(
+    {
+        "HEM",
+        "HEC",
+        "HEA",
+        "FAD",
+        "FMN",
+        "NAD",
+        "NAP",
+        "NDP",
+        "NAI",
+        "ATP",
+        "ADP",
+        "AMP",
+        "GTP",
+        "GDP",
+        "SAM",
+        "SAH",
+        "PLP",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CocrystalLigandInfo:
+    resname: str
+    chain: str
+    seq_id: str
+    heavy_atom_count: int
+    coords: list[tuple[float, float, float]]
+
+
+@dataclass(frozen=True)
+class PreparedReceptor:
+    pdb_id: str
+    receptor_hash: str
+    receptor_pdbqt_path: Path
+    clean_pdb_path: Path
+    cocrystal_ligands: list[CocrystalLigandInfo]
+    residue_coords: dict[
+        str, list[tuple[float, float, float]]
+    ]  # "CHAIN:RESSEQ" -> coords
+    protein_coords: list[tuple[float, float, float]]
+    prep_report: dict[str, Any]
+    cache_hit: bool
+    warnings: list[str] = field(default_factory=list)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{uuid.uuid4().hex}"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _select_best_altloc_atoms(residue: gemmi.Residue) -> list[gemmi.Atom]:
+    """Deduplicate alternate conformations by keeping '' / 'A' / highest occupancy per atom name."""
+    by_name: dict[str, list[gemmi.Atom]] = {}
+    for atom in residue:
+        by_name.setdefault(atom.name, []).append(atom)
+
+    selected: list[gemmi.Atom] = []
+    for atoms in by_name.values():
+        if len(atoms) == 1:
+            chosen = atoms[0]
+        else:
+
+            def _rank(a: gemmi.Atom) -> tuple[int, float, int]:
+                alt = a.altloc
+                is_blank = 2 if alt in ("\x00", "", " ") else (1 if alt == "A" else 0)
+                return (is_blank, float(a.occ), -ord(alt) if alt else 0)
+
+            chosen = max(atoms, key=_rank)
+        clone = chosen.clone()
+        clone.altloc = "\x00"
+        selected.append(clone)
+    return selected
+
+
+def _extract_structure_inventory(
+    st: gemmi.Structure,
+    options: ReceptorPrepOptions,
+) -> tuple[
+    gemmi.Structure,
+    list[CocrystalLigandInfo],
+    dict[str, list[tuple[float, float, float]]],
+    list[tuple[float, float, float]],
+    dict[str, Any],
+    list[str],
+]:
+    """Parse raw structure via gemmi: extract co-crystal ligands before cleaning, build clean receptor."""
+    if len(st) == 0:
+        raise ReceptorPrepError(
+            "Structure contains zero models", error_code="empty_structure"
+        )
+
+    model = st[0]
+    available_chains = [ch.name for ch in model]
+    if options.chains is not None:
+        selected_chain_set = set(options.chains)
+        missing_chains = [c for c in options.chains if c not in available_chains]
+        if missing_chains:
+            raise ReceptorPrepError(
+                f"Requested chain(s) not found in structure: {missing_chains} (available: {available_chains})",
+                error_code="chain_not_found",
+            )
+    else:
+        selected_chain_set = set(available_chains)
+
+    cocrystal_ligands: list[CocrystalLigandInfo] = []
+    residue_coords: dict[str, list[tuple[float, float, float]]] = {}
+    protein_coords: list[tuple[float, float, float]] = []
+    kept_modified: list[str] = []
+    kept_ions: list[str] = []
+    kept_cofactors: list[str] = []
+    removed_hetatms: set[str] = set()
+    warnings: list[str] = []
+
+    clean_st = gemmi.Structure()
+    clean_st.name = st.name
+    clean_st.cell = st.cell
+    clean_st.spacegroup_hm = st.spacegroup_hm
+    clean_model = gemmi.Model("1")
+
+    for chain in model:
+        if chain.name not in selected_chain_set:
+            continue
+
+        polymer_res_keys: set[tuple[int, str, str]] = set()
+        polymer = chain.get_polymer()
+        for res in polymer:
+            polymer_res_keys.add((res.seqid.num, res.seqid.icode, res.name))
+
+        new_chain = gemmi.Chain(chain.name)
+        for res in chain:
+            rname = res.name.strip().upper()
+            rkey = (res.seqid.num, res.seqid.icode, res.name)
+            is_polymer = rkey in polymer_res_keys or rname in STANDARD_POLYMER_RESIDUES
+
+            if rname in ("HOH", "WAT", "DOD"):
+                removed_hetatms.add(rname)
+                continue
+
+            atoms = _select_best_altloc_atoms(res)
+            heavy_coords = [
+                (float(a.pos.x), float(a.pos.y), float(a.pos.z))
+                for a in atoms
+                if a.element != gemmi.Element("H") and a.element != gemmi.Element("D")
+            ]
+
+            is_retained_cofactor = rname in COMMON_COFACTORS and options.keep_cofactors
+
+            # Record organic co-crystal ligand candidates BEFORE cleaning.
+            # Exclude cofactors retained in the receptor so they are not selected as auto-docking pockets
+            # on top of themselves (callers wishing to dock into a cofactor site pass keep_cofactors=False).
+            if (
+                not is_polymer
+                and not is_retained_cofactor
+                and rname not in SOLVENT_AND_BUFFER_RESNAMES
+                and rname not in MEEKO_SUPPORTED_MODIFIED_RESIDUES
+                and rname not in SUPPORTED_IONS
+                and len(heavy_coords) >= 6
+            ):
+                seq_str = f"{res.seqid.num}{res.seqid.icode.strip()}"
+                cocrystal_ligands.append(
+                    CocrystalLigandInfo(
+                        resname=rname,
+                        chain=chain.name,
+                        seq_id=seq_str,
+                        heavy_atom_count=len(heavy_coords),
+                        coords=heavy_coords,
+                    )
+                )
+
+            keep = False
+            if is_polymer:
+                if rname in STANDARD_POLYMER_RESIDUES:
+                    keep = True
+                elif (
+                    rname in MEEKO_SUPPORTED_MODIFIED_RESIDUES
+                    and options.keep_modified_residues
+                ):
+                    keep = True
+                    kept_modified.append(f"{chain.name}:{rname}:{res.seqid.num}")
+                elif rname == "MSE":
+                    # Kept temporarily so PDBFixer replaces MSE -> MET cleanly
+                    keep = True
+                else:
+                    # Unknown modified polymer residue: allow PDBFixer to replace if possible
+                    keep = True
+                    warnings.append(
+                        f"Non-standard polymer residue {chain.name}:{rname}:{res.seqid.num} retained for repair"
+                    )
+            elif rname in SUPPORTED_IONS and options.keep_ions:
+                keep = True
+                kept_ions.append(f"{chain.name}:{rname}:{res.seqid.num}")
+            elif rname in COMMON_COFACTORS and options.keep_cofactors:
+                # Only keep cofactors when explicitly requested and not replaced by PDBFixer
+                keep = True
+                kept_cofactors.append(f"{chain.name}:{rname}:{res.seqid.num}")
+            else:
+                removed_hetatms.add(rname)
+
+            if keep and atoms:
+                new_res = gemmi.Residue()
+                new_res.name = res.name
+                new_res.seqid = res.seqid
+                new_res.subchain = res.subchain
+                new_res.entity_type = res.entity_type
+                new_res.het_flag = res.het_flag
+                for a in atoms:
+                    new_res.add_atom(a)
+                new_chain.add_residue(new_res)
+
+                res_key_str = f"{chain.name}:{res.seqid.num}{res.seqid.icode.strip()}"
+                if heavy_coords:
+                    residue_coords[res_key_str] = heavy_coords
+                    if is_polymer:
+                        protein_coords.extend(heavy_coords)
+
+        if len(new_chain) > 0:
+            clean_model.add_chain(new_chain)
+
+    if len(clean_model) == 0 or not protein_coords:
+        raise ReceptorPrepError(
+            "No protein residues remained after receptor filtering",
+            error_code="empty_receptor",
+        )
+
+    clean_st.add_model(clean_model)
+    clean_st.setup_entities()
+
+    # Sort co-crystal ligands deterministically: largest heavy-atom count first, then chain, seq_id
+    cocrystal_ligands.sort(
+        key=lambda c: (-c.heavy_atom_count, c.chain, c.resname, c.seq_id)
+    )
+
+    prep_report: dict[str, Any] = {
+        "chains_available": available_chains,
+        "chains_selected": sorted(selected_chain_set),
+        "kept_modified_residues": kept_modified,
+        "kept_ions": kept_ions,
+        "kept_cofactors": kept_cofactors,
+        "removed_hetatms": sorted(removed_hetatms),
+        "cocrystal_ligands_found": [
+            {
+                "resname": c.resname,
+                "chain": c.chain,
+                "seq_id": c.seq_id,
+                "heavy_atoms": c.heavy_atom_count,
+            }
+            for c in cocrystal_ligands
+        ],
+    }
+    return (
+        clean_st,
+        cocrystal_ligands,
+        residue_coords,
+        protein_coords,
+        prep_report,
+        warnings,
+    )
+
+
+def _strip_phospho_excess_hydrogens(pdb_text: str) -> tuple[str, int]:
+    """Strip HOP2/HOP3 hydrogens on TPO/SEP/PTR so they match Meeko's dianionic pH 7.4 templates."""
+    out_lines: list[str] = []
+    removed = 0
+    for line in pdb_text.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 20:
+            atom_name = line[12:16].strip()
+            res_name = line[17:20].strip().upper()
+            if (
+                res_name in MEEKO_SUPPORTED_MODIFIED_RESIDUES
+                and atom_name in PHOSPHO_EXCESS_HYDROGENS
+            ):
+                removed += 1
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n", removed
+
+
+def _run_pdbfixer_on_pdb_string(
+    clean_pdb_text: str,
+    options: ReceptorPrepOptions,
+    warnings: list[str],
+) -> tuple[str, dict[str, Any]]:
+    from openmm.app import PDBFile
+    from pdbfixer import PDBFixer
+
+    fixer = PDBFixer(pdbfile=io.StringIO(clean_pdb_text))
+    # Do NOT rebuild long missing loops automatically (can block active site)
+    fixer.missingResidues = {}
+
+    fixer.findNonstandardResidues()
+    replaced_nonstandard: list[str] = []
+    preserved_nonstandard: list[str] = []
+    filtered_nonstandard = []
+    for residue, replacement in fixer.nonstandardResidues:
+        rname = residue.name.strip().upper()
+        if (
+            rname in MEEKO_SUPPORTED_MODIFIED_RESIDUES
+            and options.keep_modified_residues
+        ):
+            preserved_nonstandard.append(f"{residue.chain.id}:{rname}:{residue.id}")
+        else:
+            filtered_nonstandard.append((residue, replacement))
+            replaced_nonstandard.append(
+                f"{residue.chain.id}:{rname}:{residue.id}->{replacement}"
+            )
+    fixer.nonstandardResidues = filtered_nonstandard
+    if filtered_nonstandard:
+        fixer.replaceNonstandardResidues()
+
+    fixer.findMissingAtoms()
+    # Do NOT synthesize unminimized C-terminal OXT atoms on truncated chains:
+    # PDBFixer places OXT within ~1.8 A of CA (e.g. 8AWG THR A:231), causing false CA-OXT bonds in RDKit/Meeko.
+    fixer.missingTerminals = {}
+    missing_atoms_count = sum(len(atoms) for atoms in fixer.missingAtoms.values())
+    if missing_atoms_count > 0:
+        fixer.addMissingAtoms()
+
+    fixer.addMissingHydrogens(pH=options.ph)
+
+    buf = io.StringIO()
+    PDBFile.writeFile(fixer.topology, fixer.positions, buf, keepIds=True)
+    fixed_pdb = buf.getvalue()
+
+    fixed_pdb, stripped_h = _strip_phospho_excess_hydrogens(fixed_pdb)
+    if stripped_h > 0:
+        warnings.append(
+            f"Stripped {stripped_h} protonated phosphate hydrogen(s) (HOP2/HOP3) on TPO/SEP/PTR to match pH {options.ph} dianionic Meeko templates"
+        )
+
+    return fixed_pdb, {
+        "pdbfixer_used": True,
+        "replaced_nonstandard": replaced_nonstandard,
+        "preserved_nonstandard": preserved_nonstandard,
+        "added_missing_heavy_atoms": missing_atoms_count,
+        "stripped_phospho_hydrogens": stripped_h,
+    }
+
+
+def _convert_receptor_with_meeko(
+    pdb_text: str,
+    warnings: list[str],
+) -> str:
+    """Convert protonated receptor PDB string to PDBQT using Meeko 0.9.0 Polymer API."""
+    from meeko import PDBQTWriterLegacy, Polymer
+
+    try:
+        polymer = Polymer.from_pdb_string(
+            pdb_text,
+            default_altloc="A",
+            allow_bad_res=False,
+        )
+    except Exception as first_exc:
+        logger.warning(
+            "Strict Meeko receptor preparation failed (%s); retrying with allow_bad_res=True",
+            first_exc,
+        )
+        warnings.append(
+            f"Meeko strict receptor prep failed ({first_exc}); retried with allow_bad_res=True"
+        )
+        try:
+            polymer = Polymer.from_pdb_string(
+                pdb_text,
+                default_altloc="A",
+                allow_bad_res=True,
+                forgive_extra_bonds=True,
+            )
+        except Exception as second_exc:
+            raise ReceptorPrepError(
+                f"Meeko receptor preparation failed: {second_exc}",
+                error_code="meeko_receptor_failed",
+            ) from second_exc
+
+    pdbqt_result = PDBQTWriterLegacy.write_string_from_polymer(polymer)
+    if isinstance(pdbqt_result, tuple):
+        pdbqt_text = pdbqt_result[0]
+    else:
+        pdbqt_text = str(pdbqt_result)
+
+    if not pdbqt_text or "ATOM" not in pdbqt_text:
+        raise ReceptorPrepError(
+            "Meeko produced an empty receptor PDBQT",
+            error_code="empty_receptor_pdbqt",
+        )
+    return pdbqt_text
+
+
+def _receptor_cache_key(raw: RawStructure, options: ReceptorPrepOptions) -> str:
+    import meeko
+    import pdbfixer
+
+    payload = {
+        "schema": RECEPTOR_CACHE_SCHEMA_VERSION,
+        "pdb_id": raw.pdb_id,
+        "raw_sha256": raw.content_sha256,
+        "options": options.model_dump(mode="json"),
+        "gemmi": gemmi.__version__,
+        "meeko": str(getattr(meeko, "__version__", "unknown")),
+        "pdbfixer": str(getattr(pdbfixer, "__version__", "unknown")),
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:24]
+
+
+def _prepare_receptor_sync(
+    raw: RawStructure,
+    options: ReceptorPrepOptions,
+    cache_entry_dir: Path,
+    receptor_hash: str,
+) -> PreparedReceptor:
+    try:
+        st = gemmi.read_structure(str(raw.path))
+    except Exception as exc:
+        raise ReceptorPrepError(
+            f"Failed to parse structure {raw.pdb_id} ({raw.fmt}) with gemmi: {exc}",
+            error_code="structure_parse_failed",
+        ) from exc
+
+    (
+        clean_st,
+        cocrystal_ligands,
+        residue_coords,
+        protein_coords,
+        prep_report,
+        warnings,
+    ) = _extract_structure_inventory(st, options)
+    clean_pdb_text = clean_st.make_pdb_string()
+
+    if options.run_pdbfixer:
+        try:
+            fixed_pdb_text, fixer_info = _run_pdbfixer_on_pdb_string(
+                clean_pdb_text, options, warnings
+            )
+            prep_report.update(fixer_info)
+        except Exception as exc:
+            raise ReceptorPrepError(
+                f"PDBFixer failed on {raw.pdb_id}: {exc}",
+                error_code="pdbfixer_failed",
+            ) from exc
+    else:
+        fixed_pdb_text = clean_pdb_text
+        prep_report["pdbfixer_used"] = False
+
+    receptor_pdbqt_text = _convert_receptor_with_meeko(fixed_pdb_text, warnings)
+
+    # Reconcile kept_cofactors against residues actually retained in final receptor PDBQT
+    # (Meeko allow_bad_res=True fallback may drop untemplated cofactors like HEM/FAD/NAD).
+    if prep_report.get("kept_cofactors"):
+        present_res_keys: set[tuple[str, str, str]] = set()
+        for line in receptor_pdbqt_text.splitlines():
+            if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 26:
+                rname_p = line[17:20].strip().upper()
+                chain_p = line[21:22].strip()
+                seq_p = line[22:26].strip()
+                present_res_keys.add((chain_p, rname_p, seq_p))
+        retained_cof: list[str] = []
+        dropped_cof: list[str] = []
+        for entry in prep_report["kept_cofactors"]:
+            parts = entry.split(":")
+            if (
+                len(parts) == 3
+                and (parts[0], parts[1].upper(), parts[2]) in present_res_keys
+            ):
+                retained_cof.append(entry)
+            else:
+                dropped_cof.append(entry)
+        prep_report["kept_cofactors"] = retained_cof
+        if dropped_cof:
+            prep_report["dropped_cofactors"] = dropped_cof
+            warnings.append(
+                f"Cofactor(s) {dropped_cof} lacked Meeko templates and were omitted from receptor PDBQT"
+            )
+
+    # Atomically publish receptor cache artifacts with integrity hashes
+    cache_entry_dir.mkdir(parents=True, exist_ok=True)
+    pdbqt_path = cache_entry_dir / "receptor.pdbqt"
+    clean_pdb_path = cache_entry_dir / "clean_receptor.pdb"
+    meta_path = cache_entry_dir / "meta.json"
+
+    pdbqt_sha = hashlib.sha256(receptor_pdbqt_text.encode("utf-8")).hexdigest()
+    clean_pdb_sha = hashlib.sha256(fixed_pdb_text.encode("utf-8")).hexdigest()
+
+    _atomic_write_text(pdbqt_path, receptor_pdbqt_text)
+    _atomic_write_text(clean_pdb_path, fixed_pdb_text)
+    meta_payload = {
+        "schema_version": RECEPTOR_CACHE_SCHEMA_VERSION,
+        "pdb_id": raw.pdb_id,
+        "receptor_hash": receptor_hash,
+        "pdbqt_sha256": pdbqt_sha,
+        "clean_pdb_sha256": clean_pdb_sha,
+        "cocrystal_ligands": [
+            {
+                "resname": c.resname,
+                "chain": c.chain,
+                "seq_id": c.seq_id,
+                "heavy_atom_count": c.heavy_atom_count,
+                "coords": c.coords,
+            }
+            for c in cocrystal_ligands
+        ],
+        "residue_coords": residue_coords,
+        "protein_coords": protein_coords,
+        "prep_report": prep_report,
+        "warnings": warnings,
+    }
+    _atomic_write_text(meta_path, json.dumps(meta_payload, separators=(",", ":")))
+
+    return PreparedReceptor(
+        pdb_id=raw.pdb_id,
+        receptor_hash=receptor_hash,
+        receptor_pdbqt_path=pdbqt_path,
+        clean_pdb_path=clean_pdb_path,
+        cocrystal_ligands=cocrystal_ligands,
+        residue_coords=residue_coords,
+        protein_coords=protein_coords,
+        prep_report=prep_report,
+        cache_hit=False,
+        warnings=warnings,
+    )
+
+
+def _load_cached_receptor(
+    cache_entry_dir: Path,
+    *,
+    expected_pdb_id: str,
+    expected_hash: str,
+) -> PreparedReceptor | None:
+    pdbqt_path = cache_entry_dir / "receptor.pdbqt"
+    clean_pdb_path = cache_entry_dir / "clean_receptor.pdb"
+    meta_path = cache_entry_dir / "meta.json"
+    if not (pdbqt_path.is_file() and clean_pdb_path.is_file() and meta_path.is_file()):
+        return None
+    try:
+        if (
+            pdbqt_path.stat().st_size == 0
+            or clean_pdb_path.stat().st_size == 0
+            or meta_path.stat().st_size == 0
+        ):
+            raise ValueError("One or more cached receptor files are empty")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("schema_version") != RECEPTOR_CACHE_SCHEMA_VERSION:
+            raise ValueError("Schema version mismatch")
+        if (
+            meta.get("pdb_id") != expected_pdb_id
+            or meta.get("receptor_hash") != expected_hash
+        ):
+            raise ValueError("pdb_id or receptor_hash mismatch in cache metadata")
+
+        pdbqt_bytes = pdbqt_path.read_bytes()
+        clean_pdb_bytes = clean_pdb_path.read_bytes()
+        if hashlib.sha256(pdbqt_bytes).hexdigest() != meta.get("pdbqt_sha256"):
+            raise ValueError("receptor.pdbqt SHA-256 mismatch")
+        if hashlib.sha256(clean_pdb_bytes).hexdigest() != meta.get("clean_pdb_sha256"):
+            raise ValueError("clean_receptor.pdb SHA-256 mismatch")
+        if b"ATOM" not in pdbqt_bytes:
+            raise ValueError("Cached receptor.pdbqt contains no ATOM records")
+
+        ligs = [
+            CocrystalLigandInfo(
+                resname=c["resname"],
+                chain=c["chain"],
+                seq_id=c["seq_id"],
+                heavy_atom_count=int(c["heavy_atom_count"]),
+                coords=[tuple(pt) for pt in c["coords"]],
+            )
+            for c in meta["cocrystal_ligands"]
+        ]
+        res_coords = {
+            k: [tuple(pt) for pt in v] for k, v in meta["residue_coords"].items()
+        }
+        prot_coords = [tuple(pt) for pt in meta["protein_coords"]]
+        if not prot_coords:
+            raise ValueError("Cached receptor has empty protein_coords")
+        return PreparedReceptor(
+            pdb_id=meta["pdb_id"],
+            receptor_hash=meta["receptor_hash"],
+            receptor_pdbqt_path=pdbqt_path,
+            clean_pdb_path=clean_pdb_path,
+            cocrystal_ligands=ligs,
+            residue_coords=res_coords,
+            protein_coords=prot_coords,
+            prep_report=meta["prep_report"],
+            cache_hit=True,
+            warnings=list(meta.get("warnings") or []),
+        )
+    except Exception as exc:
+        logger.warning("Ignoring corrupt receptor cache %s: %s", cache_entry_dir, exc)
+        return None
+
+
+class ReceptorCacheManager:
+    """True single-flight per-key receptor preparation cache."""
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+        self._base_dir = settings.cache_dir / "prepared_receptors"
+        self._inflight: dict[str, asyncio.Task[PreparedReceptor]] = {}
+
+    async def prepare(
+        self, raw: RawStructure, options: ReceptorPrepOptions
+    ) -> PreparedReceptor:
+        rhash = _receptor_cache_key(raw, options)
+        entry_dir = self._base_dir / f"{raw.pdb_id}_{rhash}"
+
+        cached = _load_cached_receptor(
+            entry_dir, expected_pdb_id=raw.pdb_id, expected_hash=rhash
+        )
+        if cached is not None:
+            return cached
+
+        task = self._inflight.get(rhash)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    _prepare_receptor_sync, raw, options, entry_dir, rhash
+                ),
+                name=f"receptor-prep-{raw.pdb_id}-{rhash[:8]}",
+            )
+            self._inflight[rhash] = task
+
+            def _on_done(
+                done_task: asyncio.Task[PreparedReceptor], key: str = rhash
+            ) -> None:
+                if self._inflight.get(key) is done_task:
+                    self._inflight.pop(key, None)
+                if not done_task.cancelled():
+                    _ = done_task.exception()
+
+            task.add_done_callback(_on_done)
+
+        # Shield so disconnecting one caller never aborts or duplicates shared cache fill
+        return await asyncio.shield(task)

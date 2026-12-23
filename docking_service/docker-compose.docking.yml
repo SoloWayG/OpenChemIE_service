@@ -1,0 +1,47 @@
+services:
+  docking-cpu:
+    profiles: ["cpu"]
+    container_name: docking-service-cpu
+    build:
+      context: .
+      dockerfile: Dockerfile.cpu
+    ports:
+      - "${DOCKING_PORT:-8005}:8005"
+    environment:
+      DOCKING_DEFAULT_BACKEND: cpu
+      DOCKING_CPU_CONCURRENCY: "${DOCKING_CPU_CONCURRENCY:-2}"
+      DOCKING_CPU_THREADS_PER_JOB: "${DOCKING_CPU_THREADS_PER_JOB:-4}"
+      DOCKING_JOB_TIMEOUT_SECONDS: "${DOCKING_JOB_TIMEOUT_SECONDS:-180}"
+    volumes:
+      - docking_cache:/var/cache/docking
+    restart: unless-stopped
+
+  docking-gpu:
+    profiles: ["gpu"]
+    container_name: docking-service-gpu
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu
+      args:
+        CUDA_ARCHS: "${CUDA_ARCHS:-70;80;86;89;90;120}"
+    ports:
+      - "${DOCKING_PORT:-8005}:8005"
+    environment:
+      DOCKING_DEFAULT_BACKEND: auto
+      DOCKING_GPU_CONCURRENCY: "${DOCKING_GPU_CONCURRENCY:-1}"
+      DOCKING_CPU_CONCURRENCY: "${DOCKING_CPU_CONCURRENCY:-2}"
+      DOCKING_CPU_THREADS_PER_JOB: "${DOCKING_CPU_THREADS_PER_JOB:-4}"
+      DOCKING_JOB_TIMEOUT_SECONDS: "${DOCKING_JOB_TIMEOUT_SECONDS:-180}"
+    volumes:
+      - docking_cache:/var/cache/docking
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  docking_cache:

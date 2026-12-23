@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1.7
+
+FROM debian:bookworm-slim AS fpocket-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+RUN git clone --depth 1 --branch 4.2.4 https://github.com/Discngine/fpocket.git && \
+    cd fpocket && \
+    sed -i 's/ -pg//g' makefile && \
+    make && \
+    install -m 0755 bin/fpocket /usr/local/bin/fpocket
+
+
+FROM python:3.11-slim-bookworm AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DOCKING_DEFAULT_BACKEND=cpu \
+    DOCKING_RUN_GPU_SELF_TEST=false \
+    DOCKING_CACHE_DIR=/var/cache/docking \
+    DOCKING_WORK_ROOT=/tmp/docking_jobs
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libgomp1 \
+    libxext6 \
+    libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Official AutoDock Vina 1.2.7 static Linux x86_64 release binary (SHA-256 pinned)
+ARG VINA_SHA256="f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+RUN curl -fsSL -o /usr/local/bin/vina \
+      https://github.com/forlilab/AutoDock-Vina/releases/download/v1.2.7/vina_1.2.7_linux_x86_64 && \
+    echo "${VINA_SHA256}  /usr/local/bin/vina" | sha256sum -c - && \
+    chmod 0755 /usr/local/bin/vina
+
+COPY --from=fpocket-builder /usr/local/bin/fpocket /usr/local/bin/fpocket
+
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+COPY tests ./tests
+COPY pytest.ini ./pytest.ini
+
+# Build-time verification of binaries and critical Python imports
+RUN vina --version && \
+    (fpocket -h >/dev/null 2>&1 || true) && \
+    ldd /usr/local/bin/fpocket && \
+    python -c "import rdkit, scipy, meeko, gemmi, openmm, pdbfixer, py3Dmol, fastapi; from meeko import Polymer, MoleculePreparation, PDBQTWriterLegacy; print('CPU image imports OK:', rdkit.__version__, meeko.__version__)"
+
+RUN useradd --create-home --shell /bin/bash docking && \
+    mkdir -p /var/cache/docking /tmp/docking_jobs && \
+    chown -R docking:docking /app /var/cache/docking /tmp/docking_jobs
+
+USER docking
+
+EXPOSE 8005
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8005", "--workers", "1"]

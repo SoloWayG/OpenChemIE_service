@@ -1,0 +1,105 @@
+# syntax=docker/dockerfile:1.7
+
+ARG CUDA_ARCHS="70;80;86;89;90;120"
+
+FROM nvidia/cuda:12.8.1-devel-ubuntu22.04 AS builder
+
+ARG CUDA_ARCHS
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    git \
+    ninja-build \
+    libboost-chrono-dev \
+    libboost-filesystem-dev \
+    libboost-program-options-dev \
+    libboost-serialization-dev \
+    libboost-system-dev \
+    libboost-thread-dev \
+    libboost-timer-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# 1. Build Uni-Dock 1.2.0 with static Boost + multi-arch CUDA (V100..A100..H100..RTX 5080 sm_120)
+RUN git clone --depth 1 --branch 1.2.0 https://github.com/dptech-corp/Uni-Dock.git && \
+    cmake -S Uni-Dock/unidock -B build-unidock -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBoost_USE_STATIC_LIBS=ON \
+      -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" && \
+    cmake --build build-unidock --target unidock -j"$(nproc)" && \
+    install -m 0755 build-unidock/unidock /usr/local/bin/unidock && \
+    ldd /usr/local/bin/unidock
+
+# 2. Build fpocket 4.2.4 (strip -pg profiling flag so gmon.out is never emitted)
+RUN git clone --depth 1 --branch 4.2.4 https://github.com/Discngine/fpocket.git && \
+    cd fpocket && \
+    sed -i 's/ -pg//g' makefile && \
+    make && \
+    install -m 0755 bin/fpocket /usr/local/bin/fpocket && \
+    ldd /usr/local/bin/fpocket
+
+
+FROM nvidia/cuda:12.8.1-runtime-ubuntu22.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:/usr/local/bin:${PATH}" \
+    DOCKING_DEFAULT_BACKEND=auto \
+    DOCKING_RUN_GPU_SELF_TEST=true \
+    DOCKING_CACHE_DIR=/var/cache/docking \
+    DOCKING_WORK_ROOT=/tmp/docking_jobs
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libgomp1 \
+    libxext6 \
+    libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install standalone Python 3.11 via uv (clean isolated venv, no Conda/system Python clash)
+COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /usr/local/bin/uv
+RUN uv python install 3.11 && \
+    uv venv --python 3.11 /opt/venv
+
+# Official AutoDock Vina 1.2.7 CPU fallback binary (SHA-256 pinned) + compiled Uni-Dock 1.2.0 + fpocket 4.2.4
+ARG VINA_SHA256="f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+RUN curl -fsSL -o /usr/local/bin/vina \
+      https://github.com/forlilab/AutoDock-Vina/releases/download/v1.2.7/vina_1.2.7_linux_x86_64 && \
+    echo "${VINA_SHA256}  /usr/local/bin/vina" | sha256sum -c - && \
+    chmod 0755 /usr/local/bin/vina
+
+COPY --from=builder /usr/local/bin/unidock /usr/local/bin/unidock
+COPY --from=builder /usr/local/bin/fpocket /usr/local/bin/fpocket
+
+WORKDIR /app
+COPY requirements.txt ./
+RUN uv pip install --no-cache -r requirements.txt
+
+COPY app ./app
+COPY tests ./tests
+COPY pytest.ini ./pytest.ini
+
+# Build-time verification of binaries, shared libraries, and critical Python imports
+RUN ldd /usr/local/bin/unidock && \
+    ldd /usr/local/bin/fpocket && \
+    unidock --version && \
+    vina --version && \
+    python -c "import rdkit, scipy, meeko, gemmi, openmm, pdbfixer, py3Dmol, fastapi; from meeko import Polymer, MoleculePreparation, PDBQTWriterLegacy; print('GPU image imports OK:', rdkit.__version__, meeko.__version__)"
+
+RUN useradd --create-home --shell /bin/bash docking && \
+    mkdir -p /var/cache/docking /tmp/docking_jobs && \
+    chown -R docking:docking /app /var/cache/docking /tmp/docking_jobs
+
+USER docking
+
+EXPOSE 8005
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8005", "--workers", "1"]
