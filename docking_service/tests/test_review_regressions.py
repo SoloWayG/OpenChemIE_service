@@ -1000,7 +1000,7 @@ def test_chain_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert rec.prep_report["dropped_cofactors"] == ["BA:HEM:500"]
     assert rec.prep_report["skipped_bad_residues"] == ["BA:1"]
     meta = json.loads((tmp_path / "meta.json").read_bytes())
-    assert meta["schema_version"] == "v5" and set(meta["residue_coords"]) == {
+    assert meta["schema_version"] == "v6" and set(meta["residue_coords"]) == {
         "AA:1",
         "AA:500",
     }
@@ -1210,3 +1210,129 @@ async def test_seed_propagation(
         )
     finally:
         await orch.aclose()
+
+
+@pytest.mark.parametrize(
+    "length,names,explicit,extract",
+    [
+        (25, ["02J", "ALA", "VAL", "LEU", "PJE", "010"], False, True),
+        (20, ["AAA"] + ["ALA"] * 14, False, True),
+        (19, ["AAA"] + ["ALA"] * 5, False, False),
+        (25, ["ALA"] * 6, False, False),
+        (25, ["MSE", "TPO", "PTR", "SEP"], False, False),
+        (25, ["PJE"] + ["ALA"] * 15, False, False),
+        (25, ["PJE"] + ["ALA"] * 24, False, False),
+        (25, ["02J", "ALA", "VAL", "LEU", "PJE", "010"], True, False),
+    ],
+)
+def test_peptide_inventory(length, names, explicit, extract):
+    st = gemmi.Structure()
+    model = gemmi.Model("1")
+    for label, seq in [("A", ["ALA"] * length), ("C", names)]:
+        chain = gemmi.Chain(label)
+        for i, name in enumerate(seq, 1):
+            res = gemmi.Residue()
+            res.name = name
+            res.seqid = gemmi.SeqId(i, " ")
+            res.entity_type = gemmi.EntityType.Polymer
+            res.subchain = label
+            for element, alt in [("C", "A"), ("C", "B"), ("H", "A")]:
+                atom = gemmi.Atom()
+                atom.name = element
+                atom.element = gemmi.Element(element)
+                atom.altloc = alt
+                atom.pos = gemmi.Position(i, 0, 0 if alt == "A" else 1)
+                res.add_atom(atom)
+            chain.add_residue(res)
+        model.add_chain(chain)
+    st.add_model(model)
+    clean, ligs, coords, protein, report, warnings = _extract_structure_inventory(
+        st, ReceptorPrepOptions(chains=["A", "C"] if explicit else None)
+    )
+    if extract:
+        assert [c.name for c in clean[0]] == ["A"]
+        assert len(protein) == length and "C:1" not in coords
+        (lig,) = ligs
+        assert (lig.resname, lig.chain, lig.seq_id, lig.heavy_atom_count) == (
+            "PEP_C",
+            "C",
+            f"1-{len(names)}",
+            len(names),
+        )
+        assert lig.coords == [(i, 0, 0) for i in range(1, len(names) + 1)]
+        unknown = "010,02J,PJE" if length == 25 else "AAA"
+        assert report["extracted_peptide_ligands"] == [f"C:{len(names)}res:{unknown}"]
+        assert any("co-crystal" in w for w in warnings)
+    else:
+        assert [r.name for r in clean[0]["C"]] == names
+        assert not ligs and not report.get("extracted_peptide_ligands")
+
+
+async def test_split_timeout_keeps_completed_files_and_service_error(
+    tmp_settings, tmp_path, monkeypatch
+):
+    import sys
+
+    orch = DockingOrchestrator(tmp_settings)
+    rec_path = tmp_path / "rec.pdb"
+    rec = PreparedReceptor("1IEP", "key", rec_path, rec_path, [], {}, [], {}, False)
+    monkeypatch.setattr(orch.provider, "fetch_structure", AsyncMock())
+    monkeypatch.setattr(orch.receptor_cache, "prepare", AsyncMock(return_value=rec))
+    monkeypatch.setattr(
+        orch,
+        "_prepare_single_ligand_async",
+        AsyncMock(
+            side_effect=[
+                ligand_prep.PreparedLigand(smi, smi, "text", 1, tors, False)
+                for smi, tors in [("C", 32), ("CC", 33), ("CCC", 35)]
+            ]
+        ),
+    )
+    orch.router.capabilities = RouterCapabilities(
+        True, "1", "GPU", None, True, "2", None
+    )
+    pose = base.EngineLigandResult(0, "lig_000000", parse_docked_pdbqt(_POSE))
+    gpu = base.EngineBatchResult(
+        "unidock", "1", "balance", None, {0: pose}, gpu_name="GPU"
+    )
+    monkeypatch.setattr(
+        orch.router.gpu_engine, "dock_batch", AsyncMock(return_value=gpu)
+    )
+    children = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def record_child(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        children.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_child)
+
+    async def stall(cmd, *, cwd, timeout_seconds):
+        assert "--batch" in cmd and 0 < timeout_seconds < 3
+        script = (
+            "from pathlib import Path; import time; "
+            f"Path('lig_000001_out.pdbqt').write_text({_POSE!r}); "
+            "Path('lig_000002_out.pdbqt').write_text('MODEL 1'); time.sleep(20)"
+        )
+        return await base.run_subprocess_with_cleanup(
+            [sys.executable, "-c", script], cwd=cwd, timeout_seconds=timeout_seconds
+        )
+
+    monkeypatch.setattr("app.engines.vina_cpu.run_subprocess_with_cleanup", stall)
+    req = BatchDockingRequest(
+        pdb_id="1IEP",
+        smiles_list=["C", "CC", "CCC"],
+        backend="auto",
+        pocket=PocketSpec(mode="explicit_box", center=(0.0,) * 3, size=(20.0,) * 3),
+    )
+    try:
+        result = await orch.dock_batch(req, timeout_seconds=3)
+    finally:
+        await orch.aclose()
+    assert len(children) == 1 and children[0].returncode is not None
+    assert (result.succeeded, result.failed) == (2, 1)
+    assert result.results[0].poses and result.results[1].poses
+    assert result.results[2].error_code == "engine_timeout"
+    assert result.metadata.engine_used == "unidock+vina"
+    assert any("engine_timeout" in w for w in result.metadata.warnings)

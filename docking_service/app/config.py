@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     gpu_max_grid_points: int = Field(default=531_441, ge=1, le=531_441)
     # Uni-Dock 1.2.0 MaxConfig ligand bounds
     gpu_max_ligand_atoms: int = Field(default=300, ge=1, le=300)
-    gpu_max_ligand_torsions: int = Field(default=48, ge=1, le=48)
+    gpu_max_ligand_torsions: int = Field(default=32, ge=1, le=48)
     default_seed: int = Field(default=42, ge=1)
 
     # Storage & caching

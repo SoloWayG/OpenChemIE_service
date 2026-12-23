@@ -23,7 +23,9 @@ from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
 
-RECEPTOR_CACHE_SCHEMA_VERSION = "v5"
+RECEPTOR_CACHE_SCHEMA_VERSION = "v6"
+_MAX_PEPTIDE_LIGAND_LENGTH = 15
+_MIN_PROTEIN_CHAIN_LENGTH = 20
 _MAX_SKIPPED_BAD_RESIDUES = 10
 _MEEKO_BAD_RESIDUE_KEY_RE = re.compile(
     r"corresponding to key\s+([A-Za-z0-9]*:-?\d+[A-Za-z]?)"
@@ -280,6 +282,13 @@ def _extract_structure_inventory(
     clean_st.spacegroup_hm = st.spacegroup_hm
     clean_model = gemmi.Model("1")
 
+    supported = STANDARD_POLYMER_RESIDUES | MEEKO_SUPPORTED_MODIFIED_RESIDUES | {"MSE"}
+    has_protein_chain = options.chains is None and any(
+        sum(res.name.strip().upper() in supported for res in chain.get_polymer())
+        >= _MIN_PROTEIN_CHAIN_LENGTH
+        for chain in model
+    )
+    extracted_peptides: list[str] = []
     for chain in model:
         if chain.name not in selected_chain_set:
             continue
@@ -289,6 +298,10 @@ def _extract_structure_inventory(
         for res in polymer:
             polymer_res_keys.add((res.seqid.num, res.seqid.icode, res.name))
 
+        unknown = set()
+        if has_protein_chain and 1 <= len(polymer) <= _MAX_PEPTIDE_LIGAND_LENGTH:
+            unknown = {res.name.strip().upper() for res in polymer} - supported
+        peptide_coords: list[tuple[float, float, float]] = []
         new_chain = gemmi.Chain(chain.name)
         for res in chain:
             rname = res.name.strip().upper()
@@ -309,6 +322,10 @@ def _extract_structure_inventory(
                 for a in atoms
                 if a.element != gemmi.Element("H") and a.element != gemmi.Element("D")
             ]
+
+            if unknown and rkey in polymer_res_keys:
+                peptide_coords.extend(heavy_coords)
+                continue
 
             is_retained_cofactor = rname in COMMON_COFACTORS and options.keep_cofactors
 
@@ -380,6 +397,27 @@ def _extract_structure_inventory(
                     if is_polymer:
                         protein_coords.extend(heavy_coords)
 
+        if unknown:
+            summary = f"{chain.name}:{len(polymer)}res:{','.join(sorted(unknown))}"
+            extracted_peptides.append(summary)
+            if len(peptide_coords) >= 6:
+                cocrystal_ligands.append(
+                    CocrystalLigandInfo(
+                        resname=f"PEP_{chain.name.strip().upper()}",
+                        chain=chain.name,
+                        seq_id=f"{polymer[0].seqid}-{polymer[-1].seqid}",
+                        heavy_atom_count=len(peptide_coords),
+                        coords=peptide_coords,
+                    )
+                )
+                warnings.append(
+                    f"Extracted short non-standard peptide chain {summary} as a co-crystal ligand"
+                )
+            else:
+                warnings.append(
+                    f"Removed short non-standard peptide chain {summary}; fewer than 6 heavy atoms for a co-crystal ligand"
+                )
+
         if len(new_chain) > 0:
             clean_model.add_chain(new_chain)
 
@@ -398,6 +436,7 @@ def _extract_structure_inventory(
     )
 
     prep_report: dict[str, Any] = {
+        "extracted_peptide_ligands": extracted_peptides,
         "chains_available": available_chains,
         "chains_selected": sorted(selected_chain_set),
         "kept_modified_residues": kept_modified,

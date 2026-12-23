@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock
@@ -300,7 +301,7 @@ async def test_gpu_zero_or_partial(
         cpu.assert_awaited_once()
 
 
-@pytest.mark.parametrize("count", [48, 49])
+@pytest.mark.parametrize("count", [32, 33, 48, 49])
 def test_branch_limit_reaches_gpu_guard(
     tmp_settings: Settings, tmp_path: Path, count: int
 ) -> None:
@@ -320,3 +321,114 @@ def test_branch_limit_reaches_gpu_guard(
         tmp_settings, pocket, [_sample_ligand(tmp_path, atoms=atoms, tors=torsions)]
     )
     assert bool(reason) == (count > tmp_settings.gpu_max_ligand_torsions)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "timeout",
+        "runtime",
+        "strict",
+        "no_cpu",
+        "fallback",
+        "all_failed",
+        "gpu_timeout",
+        "cpu_only",
+    ],
+)
+async def test_mixed_routing(tmp_settings, tmp_path, monkeypatch, case):
+    assert tmp_settings.gpu_max_ligand_torsions == 32
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(
+        True, "1", "GPU", None, case != "no_cpu", "2", None
+    )
+    inputs = [_sample_ligand(tmp_path, i, tors=t) for i, t in enumerate([32, 35, 3, 7])]
+    gpu_result = replace(_ok_result("unidock"), gpu_name="GPU", elapsed_ms=11.0)
+    for i in (2, 3):
+        gpu_result.outcomes.update(_ok_result("unidock", i).outcomes)
+    gpu = AsyncMock(return_value=gpu_result)
+    cpu = AsyncMock(return_value=replace(_ok_result("vina", 1), elapsed_ms=5.0))
+    monkeypatch.setattr(router.gpu_engine, "dock_batch", gpu)
+    monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
+    if case in ("timeout", "cpu_only"):
+        cpu.side_effect = EngineTimeoutError("expired")
+    elif case == "runtime":
+        cpu.side_effect = EngineRuntimeError("crashed", error_code="vina_runtime_error")
+    elif case in ("fallback", "all_failed"):
+        gpu.side_effect = EngineRuntimeError("CUDA")
+        fallback = replace(gpu_result, engine_name="vina", gpu_name=None)
+        if case == "all_failed":
+            fallback = replace(
+                fallback,
+                outcomes={
+                    i: replace(item, parsed=None, error="missing")
+                    for i, item in fallback.outcomes.items()
+                },
+            )
+            cpu.side_effect = [fallback, EngineTimeoutError("expired")]
+        else:
+            cpu.side_effect = [fallback, _ok_result("vina", 1)]
+    elif case == "gpu_timeout":
+        gpu.side_effect = EngineTimeoutError("GPU timeout")
+    call = router.execute(
+        backend="gpu" if case == "strict" else "auto",
+        receptor_pdbqt=tmp_path / "rec",
+        ligands=[inputs[1]] if case == "cpu_only" else inputs,
+        pocket=PocketInfo(
+            source="explicit_box",
+            center=(0.0,) * 3,
+            size=(20.0,) * 3,
+            grid_points=60**3,
+        ),
+        work_dir=tmp_path,
+        options=EngineRunOptions("vina", 5, 3.0, 42),
+        deadline_monotonic=time.monotonic() + 10,
+    )
+    if case in ("strict", "no_cpu"):
+        with pytest.raises(InputValidationError) as err:
+            await call
+        assert err.value.error_code == "gpu_limit_exceeded"
+        gpu.assert_not_awaited()
+        cpu.assert_not_awaited()
+        return
+    if case == "all_failed":
+        with pytest.raises(EngineTimeoutError):
+            await call
+        assert cpu.await_count == 2
+        return
+    if case in ("gpu_timeout", "cpu_only"):
+        with pytest.raises(EngineTimeoutError):
+            await call
+        (cpu if case == "gpu_timeout" else gpu).assert_not_awaited()
+        return
+    routed = await call
+    assert gpu.await_args.kwargs["ligands"] == [inputs[i] for i in (0, 2, 3)]
+    assert cpu.await_args.kwargs["ligands"] == [inputs[1]]
+    assert cpu.await_args.kwargs["out_dir"] == tmp_path / "cpu_split_out"
+    assert (
+        cpu.await_args.kwargs["options"].timeout_seconds
+        < gpu.await_args.kwargs["options"].timeout_seconds
+    )
+    assert "split_gpu_cpu: 1/4" in routed.fallback_reason
+    result = routed.batch_result
+    assert list(result.outcomes) == [0, 1, 2, 3]
+    if case == "fallback":
+        assert (
+            result.engine_name == "vina"
+            and "gpu_runtime_error" in routed.fallback_reason
+        )
+        assert (
+            cpu.await_args_list[0].kwargs["ligands"] == gpu.await_args.kwargs["ligands"]
+        )
+        return
+    assert result.engine_name == "unidock+vina"
+    assert result.gpu_name == "GPU"
+    assert all(result.outcomes[i].parsed for i in (0, 2, 3))
+    if case == "ok":
+        assert result.elapsed_ms == 16.0
+        assert result.outcomes[1].parsed
+        assert result.engine_version == "unidock test; vina test"
+    else:
+        assert result.warnings
+        assert result.outcomes[1].error_code == cpu.side_effect.error_code

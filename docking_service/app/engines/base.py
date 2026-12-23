@@ -51,6 +51,7 @@ class EngineLigandResult:
     stem: str
     parsed: ParsedDockingOutput | None = None
     error: str | None = None
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +62,8 @@ class EngineBatchResult:
     effective_exhaustiveness: int | None
     outcomes: dict[int, EngineLigandResult]
     warnings: list[str] = field(default_factory=list)
+    gpu_name: str | None = None
+    elapsed_ms: float = 0.0
 
 
 def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:

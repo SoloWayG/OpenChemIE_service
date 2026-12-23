@@ -359,7 +359,10 @@ class DockingOrchestrator:
                                     error=eng_item.error
                                     if eng_item
                                     else "Missing engine result",
-                                    error_code="engine_missing_pose",
+                                    error_code=(
+                                        eng_item.error_code if eng_item else None
+                                    )
+                                    or "engine_missing_pose",
                                 )
                                 continue
 

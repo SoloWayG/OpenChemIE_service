@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..config import Settings
@@ -14,8 +14,18 @@ from ..errors import (
     InputValidationError,
 )
 from ..schemas import BackendChoice, PocketInfo
-from .base import EngineBatchResult, EngineRunOptions, LigandInputItem
-from .unidock_gpu import UniDockGpuEngine, gpu_incompatibility
+from .base import (
+    EngineBatchResult,
+    EngineLigandResult,
+    EngineRunOptions,
+    LigandInputItem,
+)
+from .unidock_gpu import (
+    UniDockGpuEngine,
+    gpu_incompatibility,
+    ligand_gpu_incompatibility,
+    pocket_gpu_incompatibility,
+)
 from .vina_cpu import VinaCpuEngine
 
 logger = logging.getLogger(__name__)
@@ -99,9 +109,8 @@ class EngineRouter:
         options: EngineRunOptions,
         deadline_monotonic: float,
     ) -> RoutedDockingResult:
-        gpu_incompat = self._check_gpu_compatibility(pocket=pocket, ligands=ligands)
-
         if backend == "gpu":
+            gpu_incompat = self._check_gpu_compatibility(pocket=pocket, ligands=ligands)
             if not self.capabilities.gpu_available:
                 raise EngineUnavailableError(
                     f"GPU docking requested but Uni-Dock GPU is unavailable: {self.capabilities.gpu_error}",
@@ -154,12 +163,24 @@ class EngineRouter:
                 fallback_reason=f"gpu_unavailable: {self.capabilities.gpu_error or 'not ready'}",
             )
 
-        if gpu_incompat is not None:
-            if not self.capabilities.cpu_available:
-                raise InputValidationError(
-                    f"Workload exceeds GPU limits ({gpu_incompat}) and CPU Vina is unavailable",
-                    error_code="gpu_limit_exceeded",
-                )
+        gpu_incompat = pocket_gpu_incompatibility(self._settings, pocket)
+        gpu_ligands: list[LigandInputItem] = []
+        cpu_ligands: list[LigandInputItem] = []
+        if gpu_incompat is None:
+            for lig in ligands:
+                reason = ligand_gpu_incompatibility(self._settings, lig)
+                if reason is None:
+                    gpu_ligands.append(lig)
+                else:
+                    cpu_ligands.append(lig)
+                    gpu_incompat = gpu_incompat or reason
+
+        if gpu_incompat and not self.capabilities.cpu_available:
+            raise InputValidationError(
+                f"Workload exceeds GPU limits ({gpu_incompat}) and CPU Vina is unavailable",
+                error_code="gpu_limit_exceeded",
+            )
+        if gpu_incompat and not gpu_ligands:
             return await self._run_on_cpu(
                 receptor_pdbqt=receptor_pdbqt,
                 ligands=ligands,
@@ -171,9 +192,9 @@ class EngineRouter:
             )
 
         try:
-            return await self._run_on_gpu(
+            primary = await self._run_on_gpu(
                 receptor_pdbqt=receptor_pdbqt,
-                ligands=ligands,
+                ligands=gpu_ligands,
                 pocket=pocket,
                 out_dir=work_dir / "gpu_out",
                 options=options,
@@ -189,15 +210,83 @@ class EngineRouter:
                 exc,
                 remaining,
             )
-            return await self._run_on_cpu(
+            primary = await self._run_on_cpu(
                 receptor_pdbqt=receptor_pdbqt,
-                ligands=ligands,
+                ligands=gpu_ligands,
                 pocket=pocket,
                 out_dir=work_dir / "cpu_fallback_out",
                 options=options,
                 deadline_monotonic=deadline_monotonic,
                 fallback_reason=f"gpu_runtime_error: {exc.message[:200]}",
             )
+
+        if not cpu_ligands:
+            return primary
+
+        first = primary.batch_result
+        split = f"split_gpu_cpu: {len(cpu_ligands)}/{len(ligands)} ligand(s) exceeded GPU limits ({gpu_incompat})"
+        if primary.fallback_reason:
+            split += f"; {primary.fallback_reason}"
+        # Keep a fixed minimum cleanup headroom so subprocess reap and response
+        # assembly finish before the outer request deadline discards GPU poses.
+        tail_deadline = deadline_monotonic - 1.5
+        tail_dir = work_dir / "cpu_split_out"
+        started = time.monotonic()
+        try:
+            tail = await self._run_on_cpu(
+                receptor_pdbqt=receptor_pdbqt,
+                ligands=cpu_ligands,
+                pocket=pocket,
+                out_dir=tail_dir,
+                options=options,
+                deadline_monotonic=tail_deadline,
+                fallback_reason=None,
+            )
+        except (EngineTimeoutError, EngineRuntimeError) as exc:
+            recovered = VinaCpuEngine.recover_completed(cpu_ligands, tail_dir)
+            if not recovered and not any(
+                item.parsed is not None for item in first.outcomes.values()
+            ):
+                raise
+            wait_ms = exc.details.get("queue_wait_ms", 0.0)
+            for lig in cpu_ligands:
+                if lig.index not in recovered:
+                    recovered[lig.index] = EngineLigandResult(
+                        index=lig.index,
+                        stem=lig.stem,
+                        error=str(exc),
+                        error_code=exc.error_code,
+                    )
+            warning = f"CPU split batch failed ({exc.error_code}): {exc}"
+            tail = RoutedDockingResult(
+                EngineBatchResult(
+                    "vina",
+                    self.capabilities.cpu_version,
+                    None,
+                    None,
+                    recovered,
+                    warnings=[warning],
+                    elapsed_ms=max(0.0, (time.monotonic() - started) * 1000 - wait_ms),
+                ),
+                None,
+                wait_ms,
+            )
+
+        cpu = tail.batch_result
+        mixed = first.engine_name == "unidock"
+        merged = replace(
+            first,
+            engine_name="unidock+vina" if mixed else "vina",
+            engine_version=f"unidock {first.engine_version}; vina {cpu.engine_version}"
+            if mixed
+            else cpu.engine_version,
+            outcomes=dict(sorted((first.outcomes | cpu.outcomes).items())),
+            elapsed_ms=first.elapsed_ms + cpu.elapsed_ms,
+            warnings=first.warnings + cpu.warnings,
+        )
+        return RoutedDockingResult(
+            merged, split, primary.queue_wait_ms + tail.queue_wait_ms
+        )
 
     def _remaining_timeout(self, deadline_monotonic: float) -> float:
         remaining = deadline_monotonic - time.monotonic()
@@ -271,6 +360,7 @@ class EngineRouter:
     ) -> RoutedDockingResult:
         t_wait = time.perf_counter_ns()
         wait_budget = self._remaining_timeout(deadline_monotonic)
+        queue_wait_ms = None
         acquired = False
         try:
             try:
@@ -306,6 +396,13 @@ class EngineRouter:
                 fallback_reason=fallback_reason,
                 queue_wait_ms=queue_wait_ms,
             )
+        except (EngineTimeoutError, EngineRuntimeError) as exc:
+            exc.details["queue_wait_ms"] = (
+                queue_wait_ms
+                if queue_wait_ms is not None
+                else (time.perf_counter_ns() - t_wait) / 1_000_000.0
+            )
+            raise
         finally:
             if acquired:
                 self._cpu_sem.release()

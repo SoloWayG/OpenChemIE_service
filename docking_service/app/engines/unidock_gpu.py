@@ -50,21 +50,33 @@ TORSDOF 0
 """
 
 
-def gpu_incompatibility(
-    settings: Settings, pocket: PocketInfo, ligands: list[LigandInputItem]
-) -> str | None:
-    """Return incompatibility reason if workload exceeds Uni-Dock 1.2.0 GPU hard limits."""
+def pocket_gpu_incompatibility(settings: Settings, pocket: PocketInfo) -> str | None:
     grid = compute_grid_points(rounded_box(pocket.size), settings.default_spacing)
     if grid > settings.gpu_max_grid_points:
         return (
             f"box_exceeds_gpu_grid_limit: {grid} grid points > "
             f"Uni-Dock 1.2.0 max {settings.gpu_max_grid_points} (81^3)"
         )
+    return None
+
+
+def ligand_gpu_incompatibility(settings: Settings, lig: LigandInputItem) -> str | None:
+    if lig.atom_count > settings.gpu_max_ligand_atoms:
+        return f"ligand_exceeds_gpu_atom_limit: {lig.atom_count} > {settings.gpu_max_ligand_atoms}"
+    if lig.torsion_count > settings.gpu_max_ligand_torsions:
+        return f"ligand_exceeds_gpu_torsion_limit: {lig.torsion_count} > {settings.gpu_max_ligand_torsions}"
+    return None
+
+
+def gpu_incompatibility(
+    settings: Settings, pocket: PocketInfo, ligands: list[LigandInputItem]
+) -> str | None:
+    """Return incompatibility reason if workload exceeds Uni-Dock 1.2.0 GPU hard limits."""
+    if reason := pocket_gpu_incompatibility(settings, pocket):
+        return reason
     for lig in ligands:
-        if lig.atom_count > settings.gpu_max_ligand_atoms:
-            return f"ligand_exceeds_gpu_atom_limit: {lig.atom_count} > {settings.gpu_max_ligand_atoms}"
-        if lig.torsion_count > settings.gpu_max_ligand_torsions:
-            return f"ligand_exceeds_gpu_torsion_limit: {lig.torsion_count} > {settings.gpu_max_ligand_torsions}"
+        if reason := ligand_gpu_incompatibility(settings, lig):
+            return reason
     return None
 
 
@@ -332,4 +344,6 @@ class UniDockGpuEngine(DockingEngine):
             effective_search_mode=eff_mode,
             effective_exhaustiveness=eff_exh,
             outcomes=outcomes,
+            gpu_name=self.gpu_name,
+            elapsed_ms=res.elapsed_ms,
         )

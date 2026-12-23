@@ -153,6 +153,24 @@ class VinaCpuEngine(DockingEngine):
 
         return cmd, exhaustiveness, expected_outputs
 
+    @staticmethod
+    def recover_completed(
+        ligands: list[LigandInputItem], out_dir: Path
+    ) -> dict[int, EngineLigandResult]:
+        """Read only complete pose files after a split Vina process has exited."""
+        recovered = {}
+        for lig in ligands:
+            path = out_dir / f"{lig.stem}_out.pdbqt"
+            try:
+                text = path.read_text(encoding="utf-8")
+                if not text.rstrip().endswith("ENDMDL"):
+                    continue
+                parsed = parse_docked_pdbqt(text)
+            except (OSError, UnicodeError, EngineRuntimeError):
+                continue
+            recovered[lig.index] = EngineLigandResult(lig.index, lig.stem, parsed)
+        return recovered
+
     async def dock_batch(
         self,
         *,
@@ -213,4 +231,5 @@ class VinaCpuEngine(DockingEngine):
             effective_search_mode=None,
             effective_exhaustiveness=exhaustiveness,
             outcomes=outcomes,
+            elapsed_ms=res.elapsed_ms,
         )
