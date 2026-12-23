@@ -37,6 +37,7 @@ def _patch_async_client(
     def _factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
         if captured_timeouts is not None:
             captured_timeouts.append(kwargs.get("timeout"))
+        assert kwargs["trust_env"] is False
         kwargs["transport"] = transport
         return real_async_client(*args, **kwargs)
 
@@ -215,6 +216,13 @@ def test_docking_proxy_timeout_returns_504(
     assert body["data"] is None
     assert body["error_code"] == "docking_proxy_timeout"
     assert "upstream timed out" in body["error"]
+
+
+def test_docking_proxy_invalid_url_returns_502(client, monkeypatch):
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking-gpu:badport")
+    response = client.post("/docking/", params={"smiles": "CCO", "pdb_id": "1hsg"})
+    assert response.status_code == 502
+    assert response.json()["error_code"] == "docking_proxy_error"
 
 
 def test_docking_proxy_connect_error_returns_502(

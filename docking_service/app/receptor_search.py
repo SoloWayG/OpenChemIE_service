@@ -135,16 +135,20 @@ def _alphafold(
 ) -> ReceptorCandidate:
     metric = row.get("globalMetricValue", row.get("meanPlddt"))
     confidence = float(metric) if metric is not None else None
+    gene = row.get("gene")
+    if not genes:
+        genes = gene.split() if isinstance(gene, str) else gene or []
+    score_confidence = confidence if confidence is not None else 70
     return ReceptorCandidate(
         receptor_id=identifier,
         source="alphafold",
         uniprot_id=identifier.split("-")[1],
         title=row.get("uniprotDescription"),
-        gene_names=genes or (row.get("gene") or "").split(),
+        gene_names=genes,
         organism=organism or row.get("organismScientificName"),
         release_date=row.get("modelCreatedDate"),
         mean_plddt=confidence,
-        score=round(25 + min(100, max(0, confidence or 70)) * 0.25, 2),
+        score=round(25 + min(100, max(0, score_confidence)) * 0.25, 2),
         recommended_pocket_mode="fpocket",
         warnings=[
             "Predicted model without a co-crystallized ligand. Use fpocket or an explicit pocket."
@@ -184,10 +188,9 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             try:
                 return await _json(client, f"{base}/{req.query.upper()}.json")
             except httpx.HTTPStatusError as exc:
-                if exc.response.status_code != 404:
+                if exc.response.status_code not in (400, 404):
                     raise
-                result.warnings.append("UniProt accession not found.")
-                return {}
+                result.query_type = "text"
         term = re.sub(r'["\\\x00-\x1f]', " ", req.query)
         expression = f'"{term}"'
         if re.fullmatch("[A-Za-z0-9]+", term):
@@ -256,7 +259,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
 
     async def _resolve(
         self, client: httpx.AsyncClient, req: ReceptorSearchRequest, kind: str
-    ) -> ReceptorSearchResponse:
+    ) -> tuple[ReceptorSearchResponse, bool]:
         key = req.query.upper()
         result = ReceptorSearchResponse(query=req.query, query_type=kind)
         genes = []
@@ -271,9 +274,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             af_id = key
         else:
             row = await self._uniprot(client, req, result)
-            target = row.get("primaryAccession") or (
-                key if kind == "uniprot_id" else None
-            )
+            target = row.get("primaryAccession")
             result.uniprot_id = target
             description = row.get("proteinDescription") or {}
             name = (
@@ -289,13 +290,14 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
                 ids = await self._ids(client, target)
                 if req.include_alphafold:
                     af_id = f"AF-{target}-F1"
-            if kind == "text" and not ids:
+            if result.query_type == "text" and not ids:
                 result.warnings.append(
                     "Using RCSB full-text matches. Verify target identity."
                 )
                 ids = await self._ids(client, req.query, full_text=True)
                 target = None
 
+        cacheable = True
         candidates = []
         if ids:
             data = await _json(
@@ -323,6 +325,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             except ReceptorFetchError:
                 if not candidates:
                     raise
+                cacheable = False
                 result.warnings.append(
                     "AlphaFold DB unavailable. Showing experimental entries only."
                 )
@@ -336,7 +339,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             if kind in ("pdb_id", "alphafold_id"):
                 result.uniprot_id = candidates[0].uniprot_id
                 result.protein_name = candidates[0].title
-        return result
+        return result, cacheable
 
     def _cached(self, path: Path) -> ReceptorSearchResponse | None:
         try:
@@ -372,7 +375,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
                 ) as client,
             ):
                 try:
-                    result = await self._resolve(client, request, kind)
+                    result, cacheable = await self._resolve(client, request, kind)
                 except (
                     httpx.HTTPError,
                     ValueError,
@@ -384,9 +387,12 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
                     raise ReceptorFetchError(
                         "Failed to retrieve receptor metadata"
                     ) from exc
-            await asyncio.to_thread(
-                _atomic_write_bytes, path, (result.model_dump_json() + "\n").encode()
-            )
+            if cacheable:
+                await asyncio.to_thread(
+                    _atomic_write_bytes,
+                    path,
+                    (result.model_dump_json() + "\n").encode(),
+                )
             return result
 
         start = time.perf_counter()

@@ -456,7 +456,7 @@ async def docking(
 
     timeout = _get_docking_proxy_timeout()
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             upstream_response = await client.post(
                 target_url,
                 params=query_params or None,
@@ -475,7 +475,7 @@ async def docking(
                 "error_code": "docking_proxy_timeout",
             },
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning("Docking proxy request to %s failed: %s", target_url, exc)
         return JSONResponse(
             status_code=502,

@@ -91,7 +91,7 @@ class _CachedProvider(SingleFlight[RawStructure], ReceptorProvider):
                         content_sha256=hashlib.sha256(data).hexdigest(),
                         cache_hit=True,
                     )
-                except Exception as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
                     logger.warning(
                         "Evicting corrupt raw structure cache %s: %s", path, exc
                     )
@@ -108,13 +108,15 @@ class _CachedProvider(SingleFlight[RawStructure], ReceptorProvider):
                 cached = await asyncio.to_thread(self._lookup_cached, clean_id)
                 if cached is not None:
                     return cached
-            else:
-                for ext in ("cif", "pdb"):
-                    (self._raw_cache_dir / f"{clean_id}.{ext}").unlink(missing_ok=True)
             async with self._slots:
-                return await self._download_and_cache(clean_id)
+                raw = await self._download_and_cache(clean_id)
+                if force_refresh and raw.fmt == "pdb":
+                    # A previous CIF would otherwise shadow the validated PDB.
+                    raw.path.with_suffix(".cif").unlink(missing_ok=True)
+                return raw
 
-        return await self._share(clean_id, fill)
+        key = f"refresh:{clean_id}" if force_refresh else clean_id
+        return await self._share(key, fill)
 
     @staticmethod
     @abstractmethod
@@ -156,7 +158,7 @@ class RCSBReceptorProvider(_CachedProvider):
                             await asyncio.to_thread(
                                 _validate_structure_payload, resp.content, ext
                             )
-                        except Exception as exc:
+                        except (ValueError, RuntimeError) as exc:
                             last_error = f"Invalid {ext} payload from {url}: {exc}"
                             if attempt < self._settings.rcsb_retries:
                                 await asyncio.sleep(0.5 * (attempt + 1))
@@ -213,7 +215,7 @@ async def prediction(
         response.raise_for_status()
         rows = response.json()
         if not isinstance(rows, list):
-            raise ValueError("Expected prediction list")
+            raise TypeError("Expected prediction list")
         for row in rows:
             identifier = row.get("entryId") or row.get("modelEntityId")
             if identifier == receptor_id:

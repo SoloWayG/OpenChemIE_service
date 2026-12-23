@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-
 from app.errors import ReceptorFetchError, ReceptorNotFoundError
 from app.main import create_app
 from app.rcsb import AlphaFoldReceptorProvider, CompositeReceptorProvider
@@ -131,6 +130,65 @@ def backend(tmp_settings):
         calls,
         hits,
     )
+
+
+@pytest.mark.parametrize(
+    "status, accession", [(400, "Q9H244"), (404, None), (503, None)]
+)
+async def test_gene_like_accession(tmp_settings, status, accession):
+    def handle(request):
+        if request.url.path == "/uniprotkb/P2RY12.json":
+            return httpx.Response(status)
+        if request.url.path == "/uniprotkb/search":
+            assert (
+                'gene_exact:P2RY12 OR protein_name:"P2RY12"'
+                in request.url.params["query"]
+            )
+            rows = [{"primaryAccession": accession}] if accession else []
+            return httpx.Response(200, json={"results": rows})
+        assert request.url.path.endswith("/query")
+        query = json.loads(request.content)["query"]
+        if query["service"] == "text":
+            assert accession and query["parameters"]["value"] == accession
+        else:
+            assert query["service"] == "full_text"
+        return httpx.Response(204)
+
+    service = ReceptorSearchService(tmp_settings, transport=httpx.MockTransport(handle))
+    req = ReceptorSearchRequest(query="P2RY12", include_alphafold=False)
+    if status == 503:
+        with pytest.raises(ReceptorFetchError):
+            await service.search(req)
+        return
+    result = await service.search(req)
+    assert result.query_type == "text"
+    assert result.uniprot_id == accession
+
+
+async def test_degraded_search_retries(backend, monkeypatch):
+    service, _, _ = backend
+    prediction = AsyncMock(side_effect=[ReceptorFetchError("offline"), MODEL])
+    monkeypatch.setattr("app.receptor_search.prediction", prediction)
+    req = ReceptorSearchRequest(query="P00519")
+    first = await service.search(req)
+    assert first.candidates and any("unavailable" in msg for msg in first.warnings)
+    second = await service.search(req)
+    assert not second.cache_hit
+    assert any(c.receptor_id == AF for c in second.candidates)
+    assert (await service.search(req)).cache_hit
+
+
+@pytest.mark.parametrize(
+    "gene, expected", [("A B", ["A", "B"]), (["A"], ["A"]), (None, [])]
+)
+async def test_zero_confidence(tmp_settings, gene, expected):
+    model = dict(MODEL, globalMetricValue=0.0, gene=gene)
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=[model]))
+    service = ReceptorSearchService(tmp_settings, transport=transport)
+    result = await service.search(ReceptorSearchRequest(query=AF))
+    (candidate,) = result.candidates
+    assert candidate.gene_names == expected
+    assert candidate.mean_plddt == 0.0 and candidate.score == 25
 
 
 async def test_rank(backend):
@@ -271,6 +329,27 @@ async def test_gemmi_download(tmp_settings, monkeypatch):
     raw = await provider.fetch_structure(AF)
     assert raw.fmt == "pdb" and not raw.cache_hit
     assert (await provider.fetch_structure(AF)).cache_hit and len(urls) == 5
+    original = raw.path.read_bytes()
+    del model["pdbUrl"]
+    with pytest.raises(ReceptorFetchError):
+        await provider.fetch_structure(AF, force_refresh=True)
+    assert raw.path.read_bytes() == original
+    cached, refresh = await asyncio.gather(
+        provider.fetch_structure(AF),
+        provider.fetch_structure(AF, force_refresh=True),
+        return_exceptions=True,
+    )
+    assert cached.cache_hit
+    assert isinstance(refresh, ReceptorFetchError)
+    assert raw.path.read_bytes() == original
+    assert (await provider.fetch_structure(AF)).cache_hit
+
+    model["pdbUrl"] = BASE + "/files/a.pdb"
+    cif = raw.path.with_suffix(".cif")
+    cif.write_bytes(b"data_old")
+    refreshed = await provider.fetch_structure(AF, force_refresh=True)
+    assert refreshed.fmt == "pdb" and not refreshed.cache_hit
+    assert not cif.exists()
     await provider.aclose()
 
 
