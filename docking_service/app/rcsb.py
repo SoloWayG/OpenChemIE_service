@@ -6,8 +6,12 @@ import logging
 import os
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from typing import TypeVar
+from weakref import WeakValueDictionary
 
 import gemmi
 import httpx
@@ -69,12 +73,32 @@ def _validate_structure_payload(payload: bytes, fmt: str) -> None:
         raise ValueError("Parsed structure contains zero atoms")
 
 
+_T = TypeVar("_T")
+
+
+async def _disk_operation(operation: Callable[[], _T]) -> _T:
+    # A cancelled await must not release the per-ID lock while the thread still mutates disk.
+    worker = asyncio.create_task(asyncio.to_thread(operation))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        raise
+
+
 class _CachedProvider(SingleFlight[RawStructure], ReceptorProvider):
     """Downloads mmCIF (preferred) or PDB with true single-flight validated disk cache."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._raw_cache_dir = settings.cache_dir / "raw_structures"
+        self._writers: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         super().__init__(4)
 
     def _lookup_cached(self, pdb_id: str) -> RawStructure | None:
@@ -104,8 +128,12 @@ class _CachedProvider(SingleFlight[RawStructure], ReceptorProvider):
         clean_id = self._validate_id(pdb_id)
 
         async def fill() -> RawStructure:
+            async with self._writers.setdefault(clean_id, asyncio.Lock()):
+                return await fetch_locked()
+
+        async def fetch_locked() -> RawStructure:
             if not force_refresh:
-                cached = await asyncio.to_thread(self._lookup_cached, clean_id)
+                cached = await _disk_operation(lambda: self._lookup_cached(clean_id))
                 if cached is not None:
                     return cached
             async with self._slots:
@@ -165,7 +193,9 @@ class RCSBReceptorProvider(_CachedProvider):
                                 continue
                             break
                         target = self._raw_cache_dir / f"{pdb_id}.{ext}"
-                        _atomic_write_bytes(target, resp.content)
+                        await _disk_operation(
+                            partial(_atomic_write_bytes, target, resp.content)
+                        )
                         sha = hashlib.sha256(resp.content).hexdigest()
                         logger.info(
                             "Cached RCSB structure %s (%s, %d bytes)",
@@ -280,7 +310,7 @@ class AlphaFoldReceptorProvider(_CachedProvider):
                     failure = exc
                     continue
                 path = self._raw_cache_dir / f"{pdb_id}.{ext}"
-                await asyncio.to_thread(_atomic_write_bytes, path, resp.content)
+                await _disk_operation(partial(_atomic_write_bytes, path, resp.content))
                 return RawStructure(
                     pdb_id, path, ext, hashlib.sha256(resp.content).hexdigest(), False
                 )

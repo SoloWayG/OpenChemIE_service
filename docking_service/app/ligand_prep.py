@@ -103,6 +103,16 @@ def prepare_ligand_sync(
             error_code="invalid_smiles",
         )
 
+    if any(
+        group.GetGroupType()
+        in {Chem.StereoGroupType.STEREO_AND, Chem.StereoGroupType.STEREO_OR}
+        for group in mol.GetStereoGroups()
+    ):
+        raise LigandPrepError(
+            "Ambiguous enhanced stereochemistry (CXSMILES AND/OR stereo groups) is not supported; supply explicit stereoisomers",
+            error_code="ambiguous_enhanced_stereo",
+        )
+
     input_warnings: list[str] = []
     if abs(ph - 7.4) > 1e-6:
         input_warnings.append(

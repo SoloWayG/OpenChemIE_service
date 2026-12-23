@@ -152,6 +152,9 @@ class DockingOrchestrator:
         timeout_seconds: float | None = None,
         strict_single: bool = False,
     ) -> BatchDockingData:
+        effective_seed = (
+            request.seed if request.seed is not None else self.settings.default_seed
+        )
         total_t0 = time.perf_counter_ns()
         budget = timeout_seconds or self.settings.job_timeout_seconds
         loop = asyncio.get_running_loop()
@@ -185,9 +188,11 @@ class DockingOrchestrator:
                         raw, request.receptor_prep
                     )
                 except ReceptorPrepError as exc:
-                    if exc.error_code == "structure_parse_failed" and raw.cache_hit:
+                    if exc.error_code == "structure_parse_failed" and (
+                        raw.cache_hit or not raw.path.is_file()
+                    ):
                         logger.warning(
-                            "Re-fetching raw structure %s after parse failure on cached copy",
+                            "Re-fetching raw structure %s after raw structure parse failure",
                             request.pdb_id,
                         )
                         raw = await self.provider.fetch_structure(
@@ -220,7 +225,7 @@ class DockingOrchestrator:
                 t0 = time.perf_counter_ns()
                 prep_tasks = [
                     self._prepare_single_ligand_async(
-                        smi, seed=request.seed, ph=request.ph
+                        smi, seed=effective_seed, ph=request.ph
                     )
                     for smi in request.smiles_list
                 ]
@@ -302,7 +307,7 @@ class DockingOrchestrator:
                             scoring=request.scoring,
                             num_modes=request.num_modes,
                             energy_range=request.energy_range,
-                            seed=request.seed,
+                            seed=effective_seed,
                             search_mode=request.search_mode,
                             exhaustiveness=request.exhaustiveness,
                             timeout_seconds=max(1.0, deadline - time.monotonic()),
@@ -407,7 +412,7 @@ class DockingOrchestrator:
             scoring=request.scoring,
             search_mode=eff_search_mode,
             exhaustiveness=eff_exhaustiveness,
-            seed=request.seed,
+            seed=effective_seed,
             pdb_id=receptor.pdb_id,
             receptor_cache_hit=receptor.cache_hit,
             ligand_cache_hits=ligand_cache_hits,

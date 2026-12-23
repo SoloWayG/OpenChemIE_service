@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import signal
+import subprocess
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -75,6 +76,17 @@ def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
             )
     if proc.returncode is not None:
         return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                check=True,
+                capture_output=True,
+                timeout=5,
+            )
+            return
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("taskkill failed for %s: %s", proc.pid, exc)
     try:
         proc.kill()
     except ProcessLookupError:
@@ -87,9 +99,19 @@ async def _terminate_and_reap(
     """Kill process tree and perform a bounded, cancellation-resilient reap."""
     import time
 
-    _kill_process_tree(proc)
-    deadline = time.monotonic() + reap_timeout
     cancelled_during_reap = False
+    if os.name == "nt":
+        # taskkill can block. Finish terminating the tree even on repeated cancellation.
+        kill = asyncio.create_task(asyncio.to_thread(_kill_process_tree, proc))
+        while not kill.done():
+            try:
+                await asyncio.shield(kill)
+            except asyncio.CancelledError:
+                cancelled_during_reap = True
+        kill.result()
+    else:
+        _kill_process_tree(proc)
+    deadline = time.monotonic() + reap_timeout
     wait_task: asyncio.Task[int] | None = None
     try:
         while proc.returncode is None:

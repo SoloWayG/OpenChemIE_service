@@ -25,7 +25,13 @@ from app.engines.base import EngineRunOptions, LigandInputItem
 from app.engines.router import EngineRouter, RoutedDockingResult, RouterCapabilities
 from app.engines.unidock_gpu import UniDockGpuEngine
 from app.engines.vina_cpu import VinaCpuEngine
-from app.errors import EngineRuntimeError, EngineTimeoutError
+from app.errors import (
+    EngineRuntimeError,
+    EngineTimeoutError,
+    JobNotFoundError,
+    LigandPrepError,
+    ReceptorPrepError,
+)
 from app.jobs import JobManager
 from app.ligand_prep import prepare_ligand_sync
 from app.main import _run_with_disconnect_cancel, create_app
@@ -42,6 +48,7 @@ from app.schemas import (
     BatchDockingRequest,
     BatchLigandOutcome,
     DockingMetadata,
+    DockingRequest,
     PocketInfo,
     PocketSpec,
     ReceptorPrepOptions,
@@ -699,10 +706,9 @@ def test_partial_rmsd_rejected() -> None:
 def test_dropped_cofactor_removed_before_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clean = Mock()
     protein = _minimal_pdb_bytes().decode()
     cof = "HETATM    5  FE  HEM A 500       1.000   2.000   3.000\n"
-    clean.make_pdb_string.return_value = (
+    clean = gemmi.read_pdb_string(
         cof + cof.replace("HETATM", "ATOM  ") + cof.replace("A 500", "B 500") + protein
     )
     monkeypatch.setattr(receptor_prep.gemmi, "read_structure", Mock())
@@ -869,8 +875,7 @@ def test_meeko_iterative_bad_residue_deletion_and_cap(
     assert "LYS B 262" not in seen_pdbs[3] and "SER A 100A" not in seen_pdbs[3]
 
     # Verify _prepare_receptor_sync strips skipped residues from clean_receptor.pdb and hashes match
-    clean = Mock()
-    clean.make_pdb_string.return_value = combined_pdb
+    clean = gemmi.read_pdb_string(combined_pdb)
     monkeypatch.setattr(receptor_prep.gemmi, "read_structure", Mock())
     monkeypatch.setattr(
         receptor_prep,
@@ -921,3 +926,287 @@ def test_meeko_iterative_bad_residue_deletion_and_cap(
     assert exc_info.value.error_code == "meeko_receptor_failed"
     # 1 strict attempt + 11 fallback attempts (0..10 skipped keys -> stops before 11th)
     assert counter == 12
+
+
+@pytest.mark.parametrize("name", ["TRP", "GLU", "ARG", "TYR", "PHE", "HIS"])
+def test_free_amino_acid(name: str) -> None:
+    atoms = "".join(
+        f"HETATM{i:5}  C{i % 10}  {name} B 200       1.000   2.000   3.000  1.00 20.00           C\n"
+        for i in range(5, 11)
+    )
+    st = gemmi.read_pdb_string(_minimal_pdb_bytes().decode().split("TER")[0] + atoms)
+    clean, ligands, coords, protein, _, _ = _extract_structure_inventory(
+        st, ReceptorPrepOptions()
+    )
+    assert [lig.resname for lig in ligands] == [name]
+    assert (
+        set(coords) == {"A:1"}
+        and len(protein) == 4
+        and name not in clean.make_pdb_string()
+    )
+
+
+def test_strip_links_and_terminators() -> None:
+    atom = _minimal_pdb_bytes().decode().splitlines()[0]
+    other = atom.replace(" A   1", "BA   1").replace("ATOM      1", "ATOM      2")
+    text = "\n".join(
+        [
+            atom,
+            "TER",
+            "TER",
+            other,
+            "TER",
+            "CONECT    1    2",
+            "CONECT    2    1",
+            "CONECT    1    3",
+            "END",
+        ]
+    )
+    assert receptor_prep._strip_pdb_residue_keys(text, {"BA:1"}) == "\n".join(
+        [atom, "TER", "CONECT    1    3", "END"]
+    )
+    assert receptor_prep._strip_pdb_residue_keys(text, set()) == text
+
+
+def test_chain_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    protein = _minimal_pdb_bytes().decode().split("TER")[0]
+    cof = "HETATM    5  FE  HEM A 500       1.000   2.000   3.000  1.00 20.00          FE\n"
+    st = gemmi.read_pdb_string(
+        protein
+        + cof
+        + protein.replace(" A   1", " B   1")
+        + cof.replace("A 500", "B 500")
+    )
+    st[0][0].name = "AA"
+    st[0][1].name = "BA"
+    path = tmp_path / "raw.cif"
+    st.make_mmcif_document().write_file(str(path))
+
+    def convert(pdb: str, _warnings: list[str]) -> tuple[str, list[str]]:
+        names = [ch.name for ch in gemmi.read_pdb_string(pdb)[0]]
+        assert len(set(names)) == 2 and all(len(n) == 1 for n in names)
+        return receptor_prep._strip_pdb_residue_keys(
+            pdb, {f"{names[1]}:1", f"{names[1]}:500"}
+        ), [f"{names[1]}:1"]
+
+    monkeypatch.setattr(receptor_prep, "_convert_receptor_with_meeko", convert)
+    rec = receptor_prep._prepare_receptor_sync(
+        RawStructure("1IEP", path, "cif", "sha", False),
+        ReceptorPrepOptions(run_pdbfixer=False, keep_cofactors=True),
+        tmp_path,
+        "key",
+    )
+    assert rec.prep_report["kept_cofactors"] == ["AA:HEM:500"]
+    assert rec.prep_report["dropped_cofactors"] == ["BA:HEM:500"]
+    assert rec.prep_report["skipped_bad_residues"] == ["BA:1"]
+    meta = json.loads((tmp_path / "meta.json").read_bytes())
+    assert meta["schema_version"] == "v5" and set(meta["residue_coords"]) == {
+        "AA:1",
+        "AA:500",
+    }
+    assert len(meta["protein_coords"]) == len(rec.protein_coords) == 4
+
+
+@pytest.mark.parametrize("group", ["&1", "o1", "a"])
+def test_enhanced_stereo(group: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    prepare = Mock()
+    monkeypatch.setattr(ligand_prep, "_prepare_canonical", prepare)
+    smiles = f"C[C@H](F)Cl |{group}:1|"
+    if group == "a":
+        prepare_ligand_sync(smiles)
+        prepare.assert_called_once()
+    else:
+        with pytest.raises(LigandPrepError) as err:
+            prepare_ligand_sync(smiles)
+        assert err.value.error_code == "ambiguous_enhanced_stereo"
+        prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_windows_tree(monkeypatch: pytest.MonkeyPatch, failed: bool) -> None:
+    proc = Mock(pid=321, returncode=None)
+    run = Mock(side_effect=OSError() if failed else None)
+    monkeypatch.setattr(base, "os", Mock())
+    base.os.name = "nt"
+    monkeypatch.setattr(base.subprocess, "run", run)
+    base._kill_process_tree(proc)
+    assert run.call_args.args[0] == ["taskkill", "/PID", "321", "/T", "/F"]
+    assert proc.kill.called == failed
+
+
+@pytest.mark.asyncio
+async def test_job_retention_and_keys(tmp_settings: Settings) -> None:
+    manager = JobManager(tmp_settings, Mock(), max_retained_jobs=1)
+
+    def request(key: str) -> BatchDockingRequest:
+        return BatchDockingRequest(
+            pdb_id="1IEP", smiles_list=["C"], idempotency_key=key
+        )
+
+    for blank in ("", "  "):
+        with pytest.raises(ValidationError):
+            request(blank)
+    first = manager.submit_batch_job(request(" x "))
+    assert manager.submit_batch_job(request("x")) is first
+    await manager.cancel_job(first.job_id)
+    second = manager.submit_batch_job(request("y"))
+    await manager.cancel_job(second.job_id)
+    with pytest.raises(JobNotFoundError):
+        manager.get_job(first.job_id)
+    assert manager.get_job(second.job_id).status == "cancelled"
+    active = manager.submit_batch_job(request("x"))
+    second.finished_at = 0
+    manager.prune_expired()
+    assert manager.get_job(active.job_id).status == "queued"
+    assert not manager._idempotency_index.get("y")
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation(tmp_settings: Settings) -> None:
+    started, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def work(_: BatchDockingRequest) -> None:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            closing.set()
+            await release.wait()
+
+    manager = JobManager(tmp_settings, Mock(dock_batch=work))
+    rec = manager.submit_batch_job(
+        BatchDockingRequest(pdb_id="1IEP", smiles_list=["C"])
+    )
+    async with asyncio.timeout(3):
+        await started.wait()
+        caller = asyncio.create_task(manager.cancel_job(rec.job_id))
+        await closing.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert rec.task and not rec.task.done()
+        release.set()
+        await asyncio.gather(rec.task, return_exceptions=True)
+        assert manager.in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_periodic_cleanup(
+    tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(tmp_settings)
+    monkeypatch.setattr(app.state.orchestrator.router, "startup_probe", AsyncMock())
+    prune = Mock()
+    monkeypatch.setattr(app.state.job_manager, "prune_expired", prune)
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0)
+        prune.assert_called_once()
+        task = next(
+            t for t in asyncio.all_tasks() if t.get_name() == "prune-docking-jobs"
+        )
+    assert task.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exists,hit,expected", [(False, False, 2), (True, False, 1), (True, True, 2)]
+)
+async def test_raw_retry(
+    tmp_settings: Settings, tmp_path: Path, exists: bool, hit: bool, expected: int
+) -> None:
+    orch = DockingOrchestrator(tmp_settings)
+    path = tmp_path / "raw.cif"
+    if exists:
+        path.touch()
+    fetch = AsyncMock(return_value=RawStructure("1IEP", path, "cif", "sha", hit))
+    orch.provider.fetch_structure = fetch
+    orch.receptor_cache.prepare = AsyncMock(
+        side_effect=ReceptorPrepError("bad", error_code="structure_parse_failed")
+    )
+    try:
+        with pytest.raises(ReceptorPrepError):
+            await orch.dock_batch(BatchDockingRequest(pdb_id="1IEP", smiles_list=["C"]))
+        assert fetch.await_count == expected
+        assert bool(fetch.await_args.kwargs.get("force_refresh")) == (expected == 2)
+    finally:
+        await orch.aclose()
+
+
+@pytest.mark.asyncio
+async def test_refresh_serialized_by_id(tmp_settings: Settings, tmp_path: Path) -> None:
+    provider = RCSBReceptorProvider(tmp_settings)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls: list[str] = []
+
+    async def download(key: str) -> RawStructure:
+        calls.append(key)
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+        return RawStructure(key, tmp_path / f"{key}.pdb", "pdb", "sha", False)
+
+    provider._download_and_cache = download
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(provider.fetch_structure("1IEP"))
+        await entered.wait()
+        refresh = asyncio.create_task(
+            provider.fetch_structure("1iep", force_refresh=True)
+        )
+        await provider.fetch_structure("2ABC", force_refresh=True)
+        assert calls == ["1IEP", "2ABC"]
+        release.set()
+        await asyncio.gather(first, refresh)
+        assert calls == ["1IEP", "2ABC", "1IEP"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "single,seed", [(True, None), (False, None), (True, 7), (False, 7)]
+)
+async def test_seed_propagation(
+    tmp_settings: Settings, tmp_path: Path, single: bool, seed: int | None
+) -> None:
+    cfg = Settings(
+        cache_dir=tmp_settings.cache_dir,
+        work_root=tmp_settings.work_root,
+        default_seed=123,
+    )
+    orch = DockingOrchestrator(cfg)
+    rec = PreparedReceptor("1IEP", "key", tmp_path, tmp_path, [], {}, [], {}, False)
+    orch.provider.fetch_structure = AsyncMock()
+    orch.receptor_cache.prepare = AsyncMock(return_value=rec)
+    prep = AsyncMock(
+        return_value=ligand_prep.PreparedLigand("C", "C", "text", 1, 0, False)
+    )
+    orch._prepare_single_ligand_async = prep
+    item = base.EngineLigandResult(0, "lig", parse_docked_pdbqt(_POSE))
+    batch = base.EngineBatchResult("vina", "1", None, None, {0: item})
+    execute = AsyncMock(return_value=RoutedDockingResult(batch, None, 0.0))
+    orch.router.execute = execute
+    pocket = PocketSpec(mode="explicit_box", center=(0.0,) * 3, size=(20.0,) * 3)
+    try:
+        if single:
+            result = await orch.dock_single(
+                DockingRequest(
+                    pdb_id="1IEP",
+                    smiles="C",
+                    pocket=pocket,
+                    seed=seed,
+                    include_visualization=False,
+                )
+            )
+        else:
+            result = await orch.dock_batch(
+                BatchDockingRequest(
+                    pdb_id="1IEP", smiles_list=["C"], pocket=pocket, seed=seed
+                )
+            )
+        assert (
+            result.metadata.seed
+            == execute.await_args.kwargs["options"].seed
+            == prep.await_args.kwargs["seed"]
+            == (seed or 123)
+        )
+    finally:
+        await orch.aclose()

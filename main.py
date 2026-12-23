@@ -1,10 +1,12 @@
+import asyncio
 import logging
 import math
 import os
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
 import httpx
 import numpy as np
@@ -108,6 +110,27 @@ def _get_docking_proxy_timeout() -> float:
     return timeout
 
 
+_ocr_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr")
+_T = TypeVar("_T")
+
+
+async def _infer(method: Callable[[Any], _T], argument: Any) -> _T:
+    future = asyncio.get_running_loop().run_in_executor(_ocr_worker, method, argument)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # Cancel queued jobs immediately; if already running, keep temporary PDFs alive until done.
+        future.cancel()
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        raise
+
+
 @app.get("/")
 def index() -> dict[str, str]:
     return {"response": "Chemical tools"}
@@ -145,8 +168,8 @@ async def extract_reactions_from_pdf(
             tmp_path = tmp.name
 
         try:
-            figure_results = openchemie_model.extract_reactions_from_figures_in_pdf(
-                tmp_path
+            figure_results = await _infer(
+                openchemie_model.extract_reactions_from_figures_in_pdf, tmp_path
             )
             for figure in figure_results:
                 for reaction in figure.get("reactions", []):
@@ -204,7 +227,9 @@ async def extract_reactions_from_figure(
                 },
             )
 
-        figure_results = openchemie_model.extract_reactions_from_figures([image_array])
+        figure_results = await _infer(
+            openchemie_model.extract_reactions_from_figures, [image_array]
+        )
         for figure in figure_results:
             for reaction in figure.get("reactions", []):
                 _clean_reaction_entities(reaction.get("reactants", []))
@@ -259,8 +284,8 @@ async def extract_molecules_from_pdf(
             tmp_path = tmp.name
 
         try:
-            figure_results = (
-                openchemie_model.extract_molecule_corefs_from_figures_in_pdf(tmp_path)
+            figure_results = await _infer(
+                openchemie_model.extract_molecule_corefs_from_figures_in_pdf, tmp_path
             )
             for figure in figure_results:
                 figure["bboxes"] = [
@@ -315,8 +340,8 @@ async def extract_molecules_from_figure(
                 },
             )
 
-        figure_results = openchemie_model.extract_molecule_corefs_from_figures(
-            [image_array]
+        figure_results = await _infer(
+            openchemie_model.extract_molecule_corefs_from_figures, [image_array]
         )
         for figure in figure_results:
             figure["bboxes"] = [
@@ -381,7 +406,7 @@ async def convert_image_to_smiles(
                 },
             )
 
-        output = molscribe_model.predict_image(image_array)
+        output = await _infer(molscribe_model.predict_image, image_array)
         smiles = output.get("smiles", "")
 
         if not smiles:

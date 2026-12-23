@@ -69,3 +69,41 @@ def test_validate_input_ligand_pdbqt_limits() -> None:
         validate_input_ligand_pdbqt(
             "ATOM      1  C1  UNL     1       1.000   2.000   3.000\n"
         )
+
+
+@pytest.mark.parametrize(
+    "suffix", ["BRANCH 1 2", "ENDBRANCH 1 2", "TORSDOF -1", "TORSDOF 1.5", "TORSDOF"]
+)
+def test_invalid_tree(suffix: str) -> None:
+    with pytest.raises(ValueError):
+        validate_input_ligand_pdbqt(VALID_MULTI_MODEL.split("TORSDOF")[0] + suffix)
+
+
+@pytest.mark.parametrize(
+    "declared,expected", [("", 2), ("TORSDOF 1", 2), ("TORSDOF 3", 3)]
+)
+def test_actual_torsions(declared: str, expected: int) -> None:
+    text = (
+        VALID_MULTI_MODEL.split("TORSDOF")[0]
+        + "BRANCH 1 2\nBRANCH 2 3\nENDBRANCH 2 3\nENDBRANCH 1 2\n"
+        + declared
+    )
+    assert validate_input_ligand_pdbqt(text) == (1, expected)
+    with pytest.raises(ValueError, match="torsions"):
+        validate_input_ligand_pdbqt(text, max_torsions=1)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        VALID_MULTI_MODEL.replace("MODEL 1", "MODEL 2"),
+        VALID_MULTI_MODEL.replace("MODEL 2", "MODEL 1"),
+        VALID_MULTI_MODEL.replace("MODEL 2", "MODEL 3"),
+        "ATOM  1\n" + VALID_MULTI_MODEL,
+        VALID_MULTI_MODEL + "HETATM 1",
+        VALID_MULTI_MODEL + "REMARK VINA RESULT: -1 0 0",
+    ],
+)
+def test_strict_models(bad: str) -> None:
+    with pytest.raises(EngineRuntimeError):
+        parse_docked_pdbqt(bad)

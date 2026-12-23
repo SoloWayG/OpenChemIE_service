@@ -138,14 +138,22 @@ def create_app(
     search = search_service or ReceptorSearchService(cfg)
     job_manager = JobManager(cfg, orch)
 
+    async def prune_jobs() -> None:
+        while True:
+            job_manager.prune_expired()
+            await asyncio.sleep(min(60.0, max(1.0, cfg.job_ttl_seconds / 2)))
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         orch.cleanup_orphaned_workdirs()
         await orch.router.startup_probe()
+        cleanup = asyncio.create_task(prune_jobs(), name="prune-docking-jobs")
         try:
             yield
         finally:
             try:
+                cleanup.cancel()
+                await asyncio.gather(cleanup, return_exceptions=True)
                 await job_manager.shutdown()
             finally:
                 try:

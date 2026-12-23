@@ -43,7 +43,16 @@ class _JobRecord:
 class JobManager:
     """In-memory bounded job manager (requires single uvicorn worker) with TTL, idempotency, and cancel."""
 
-    def __init__(self, settings: Settings, orchestrator: DockingOrchestrator) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        orchestrator: DockingOrchestrator,
+        *,
+        max_retained_jobs: int = 256,
+    ) -> None:
+        if max_retained_jobs < 1:
+            raise ValueError("max_retained_jobs must be positive")
+        self.max_retained_jobs = max_retained_jobs
         self._settings = settings
         self._orchestrator = orchestrator
         self._jobs: dict[str, _JobRecord] = {}
@@ -72,15 +81,22 @@ class JobManager:
     def release_sync_slot(self) -> None:
         self._in_flight = max(0, self._in_flight - 1)
 
-    def _prune_expired(self) -> None:
+    def prune_expired(self) -> None:
         now = time.time()
-        expired_ids = [
-            jid
-            for jid, rec in self._jobs.items()
-            if rec.finished_at is not None
-            and (now - rec.finished_at) > self._settings.job_ttl_seconds
-        ]
-        for jid in expired_ids:
+        finished = sorted(
+            (
+                (rec.finished_at, jid)
+                for jid, rec in self._jobs.items()
+                if rec.finished_at is not None
+            ),
+            key=lambda pair: pair[0],
+        )
+        for i, (timestamp, jid) in enumerate(finished):
+            if (
+                i >= len(finished) - self.max_retained_jobs
+                and now - timestamp <= self._settings.job_ttl_seconds
+            ):
+                break
             rec = self._jobs.pop(jid, None)
             if rec and rec.idempotency_key:
                 if self._idempotency_index.get(rec.idempotency_key) == jid:
@@ -94,7 +110,7 @@ class JobManager:
         ).hexdigest()
 
     def submit_batch_job(self, request: BatchDockingRequest) -> _JobRecord:
-        self._prune_expired()
+        self.prune_expired()
         p_hash = self._payload_hash(request)
 
         if request.idempotency_key:
@@ -138,6 +154,7 @@ class JobManager:
             self._in_flight = max(0, self._in_flight - 1)
         if rec.finished_at is None:
             rec.finished_at = time.time()
+        self.prune_expired()
         if task.cancelled():
             if rec.status in ("queued", "running"):
                 rec.status = "cancelled"
@@ -183,23 +200,25 @@ class JobManager:
                 self._in_flight = max(0, self._in_flight - 1)
 
     def get_job(self, job_id: str) -> JobStatusResponse:
-        self._prune_expired()
+        self.prune_expired()
         rec = self._jobs.get(job_id)
         if rec is None:
             raise JobNotFoundError(f"Docking job '{job_id}' not found")
         return self._to_response(rec)
 
     async def cancel_job(self, job_id: str) -> JobStatusResponse:
-        self._prune_expired()
+        self.prune_expired()
         rec = self._jobs.get(job_id)
         if rec is None:
             raise JobNotFoundError(f"Docking job '{job_id}' not found")
         if rec.task is not None and not rec.task.done():
             rec.task.cancel()
             try:
-                await rec.task
+                await asyncio.shield(rec.task)
             except asyncio.CancelledError:
-                pass
+                caller = asyncio.current_task()
+                if (caller is not None and caller.cancelling()) or not rec.task.done():
+                    raise
             except Exception:
                 pass
         if rec.task is not None and rec.task.done():

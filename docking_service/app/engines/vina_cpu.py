@@ -122,7 +122,7 @@ class VinaCpuEngine(DockingEngine):
             "--num_modes",
             str(options.num_modes),
             "--energy_range",
-            f"{options.energy_range:.2f}",
+            f"{options.energy_range:g}",
             "--seed",
             str(options.seed),
             "--cpu",

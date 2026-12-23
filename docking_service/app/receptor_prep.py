@@ -23,7 +23,7 @@ from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
 
-RECEPTOR_CACHE_SCHEMA_VERSION = "v4"
+RECEPTOR_CACHE_SCHEMA_VERSION = "v5"
 _MAX_SKIPPED_BAD_RESIDUES = 10
 _MEEKO_BAD_RESIDUE_KEY_RE = re.compile(
     r"corresponding to key\s+([A-Za-z0-9]*:-?\d+[A-Za-z]?)"
@@ -293,7 +293,11 @@ def _extract_structure_inventory(
         for res in chain:
             rname = res.name.strip().upper()
             rkey = (res.seqid.num, res.seqid.icode, res.name)
-            is_polymer = rkey in polymer_res_keys or rname in STANDARD_POLYMER_RESIDUES
+            is_polymer = rkey in polymer_res_keys or (
+                rname in STANDARD_POLYMER_RESIDUES
+                and res.het_flag != "H"
+                and res.entity_type != gemmi.EntityType.NonPolymer
+            )
 
             if rname in ("HOH", "WAT", "DOD"):
                 removed_hetatms.add(rname)
@@ -499,20 +503,81 @@ def _run_pdbfixer_on_pdb_string(
     }
 
 
-def _strip_pdb_residue_keys(pdb_text: str, residue_keys: set[str]) -> str:
-    """Remove ATOM/HETATM/ANISOU lines belonging to any `<chain>:<resseq><icode>` key."""
-    if not residue_keys:
+def _strip_pdb_residue_keys(
+    pdb_text: str, residue_keys: set[str], *, cofactors: set[str] | None = None
+) -> str:
+    """Remove residues, their connectivity records and dangling chain terminators."""
+    if not residue_keys and not cofactors:
         return pdb_text
-    return "".join(
-        line
-        for line in pdb_text.splitlines(keepends=True)
-        if not (
-            line.startswith(("ATOM  ", "HETATM", "ANISOU"))
-            and len(line) >= 26
-            and f"{line[21:22].strip()}:{line[22:26].strip()}{line[26:27].strip() if len(line) >= 27 else ''}"
-            in residue_keys
+
+    def removed(line: str) -> bool:
+        chain = line[20:22].strip()
+        seq = line[22:26].strip()
+        return f"{chain}:{seq}{line[26:27].strip()}" in residue_keys or bool(
+            cofactors and f"{chain}:{line[17:20].strip().upper()}:{seq}" in cofactors
         )
-    )
+
+    lines = pdb_text.splitlines(keepends=True)
+    deleted = {
+        line[6:11].strip()
+        for line in lines
+        if line.startswith(("ATOM  ", "HETATM")) and removed(line)
+    }
+    kept: list[str] = []
+    last_chain: str | None = None
+    for line in lines:
+        if line.startswith(("ATOM  ", "HETATM", "ANISOU")):
+            if removed(line):
+                continue
+            if not line.startswith("ANISOU"):
+                last_chain = line[20:22].strip()
+        elif line.startswith("TER"):
+            chain = line[20:22].strip()
+            orphan = last_chain is None or (chain and chain != last_chain)
+            last_chain = None
+            if orphan:
+                continue
+            if removed(line):
+                kept.append("TER\n")
+                continue
+        elif line.startswith("CONECT") and any(
+            line[i : i + 5].strip() in deleted for i in range(6, len(line), 5)
+        ):
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def _remap_chain(key: str, mapping: dict[str, str]) -> str:
+    chain, sep, rest = key.partition(":")
+    return mapping.get(chain, chain) + sep + rest
+
+
+def _final_coordinates(
+    pdb_text: str, short_to_orig: dict[str, str]
+) -> tuple[
+    dict[str, list[tuple[float, float, float]]], list[tuple[float, float, float]]
+]:
+    residues: dict[str, list[tuple[float, float, float]]] = {}
+    protein: list[tuple[float, float, float]] = []
+    for chain in gemmi.read_pdb_string(pdb_text)[0]:
+        original = short_to_orig.get(chain.name, chain.name)
+        for res in chain:
+            coords = [
+                (a.pos.x, a.pos.y, a.pos.z) for a in res if not a.element.is_hydrogen
+            ]
+            if not coords:
+                continue
+            residues.setdefault(
+                f"{original}:{res.seqid.num}{res.seqid.icode.strip()}", []
+            ).extend(coords)
+            if res.name not in COMMON_COFACTORS and res.name not in SUPPORTED_IONS:
+                protein.extend(coords)
+    if not protein:
+        raise ReceptorPrepError(
+            "No protein atoms remain after preparation", error_code="empty_receptor"
+        )
+    return residues, protein
 
 
 def _convert_receptor_with_meeko(
@@ -636,6 +701,15 @@ def _prepare_receptor_sync(
         prep_report,
         warnings,
     ) = _extract_structure_inventory(st, options)
+    original_names = [chain.name for chain in clean_st[0]]
+    orig_to_short: dict[str, str] = {}
+    if any(len(name) > 1 for name in original_names):
+        clean_st.shorten_chain_names()
+        orig_to_short = dict(
+            zip(original_names, (chain.name for chain in clean_st[0]), strict=True)
+        )
+        prep_report["chain_mapping"] = orig_to_short
+    short_to_orig = {v: k for k, v in orig_to_short.items()}
     clean_pdb_text = clean_st.make_pdb_string()
 
     if options.run_pdbfixer:
@@ -643,6 +717,12 @@ def _prepare_receptor_sync(
             fixed_pdb_text, fixer_info = _run_pdbfixer_on_pdb_string(
                 clean_pdb_text, options, warnings
             )
+            for field_name in ("preserved_nonstandard", "replaced_nonstandard"):
+                if short_to_orig and field_name in fixer_info:
+                    fixer_info[field_name] = [
+                        _remap_chain(key, short_to_orig)
+                        for key in fixer_info[field_name]
+                    ]
             prep_report.update(fixer_info)
         except Exception as exc:
             raise ReceptorPrepError(
@@ -660,6 +740,9 @@ def _prepare_receptor_sync(
         fixed_pdb_text = _strip_pdb_residue_keys(
             fixed_pdb_text, set(skipped_bad_residues)
         )
+        skipped_bad_residues = [
+            _remap_chain(key, short_to_orig) for key in skipped_bad_residues
+        ]
         prep_report["skipped_bad_residues"] = skipped_bad_residues
         warnings.append(
             f"Skipped {len(skipped_bad_residues)} malformed residue(s) during Meeko receptor prep: {skipped_bad_residues}"
@@ -672,13 +755,13 @@ def _prepare_receptor_sync(
         for line in receptor_pdbqt_text.splitlines():
             if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 26:
                 rname_p = line[17:20].strip().upper()
-                chain_p = line[21:22].strip()
+                chain_p = line[20:22].strip()
                 seq_p = line[22:26].strip()
                 present_res_keys.add((chain_p, rname_p, seq_p))
         retained_cof: list[str] = []
         dropped_cof: list[str] = []
         for entry in prep_report["kept_cofactors"]:
-            parts = entry.split(":")
+            parts = _remap_chain(entry, orig_to_short).split(":")
             if (
                 len(parts) == 3
                 and (parts[0], parts[1].upper(), parts[2]) in present_res_keys
@@ -688,20 +771,17 @@ def _prepare_receptor_sync(
                 dropped_cof.append(entry)
         prep_report["kept_cofactors"] = retained_cof
         if dropped_cof:
-            dropped = set(dropped_cof)
-            fixed_pdb_text = "".join(
-                line
-                for line in fixed_pdb_text.splitlines(keepends=True)
-                if not (
-                    line.startswith(("ATOM  ", "HETATM"))
-                    and f"{line[21:22].strip()}:{line[17:20].strip().upper()}:{line[22:26].strip()}"
-                    in dropped
-                )
+            fixed_pdb_text = _strip_pdb_residue_keys(
+                fixed_pdb_text,
+                set(),
+                cofactors={_remap_chain(key, orig_to_short) for key in dropped_cof},
             )
             prep_report["dropped_cofactors"] = dropped_cof
             warnings.append(
                 f"Cofactor(s) {dropped_cof} lacked Meeko templates and were omitted from receptor PDBQT"
             )
+
+    residue_coords, protein_coords = _final_coordinates(fixed_pdb_text, short_to_orig)
 
     # Atomically publish receptor cache artifacts with integrity hashes
     cache_entry_dir.mkdir(parents=True, exist_ok=True)

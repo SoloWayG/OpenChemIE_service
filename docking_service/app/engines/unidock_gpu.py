@@ -242,7 +242,7 @@ class UniDockGpuEngine(DockingEngine):
             "--num_modes",
             str(options.num_modes),
             "--energy_range",
-            f"{options.energy_range:.2f}",
+            f"{options.energy_range:g}",
             "--seed",
             str(options.seed),
             "--verbosity",
@@ -322,6 +322,10 @@ class UniDockGpuEngine(DockingEngine):
                     error=f"Failed to parse Uni-Dock output for '{lig.stem}': {exc}",
                 )
 
+        if ligands and not any(item.parsed is not None for item in outcomes.values()):
+            raise EngineRuntimeError(
+                "Uni-Dock produced no valid poses", error_code="gpu_empty_output"
+            )
         return EngineBatchResult(
             engine_name=self.name,
             engine_version=self._version,

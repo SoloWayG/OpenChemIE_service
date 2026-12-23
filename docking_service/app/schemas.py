@@ -123,7 +123,7 @@ class DockingParams(BaseModel):
     exhaustiveness: int | None = Field(default=None, ge=1, le=1024)
     num_modes: int = Field(default=9, ge=1, le=50)
     energy_range: float = Field(default=3.0, gt=0.0, le=20.0)
-    seed: int = Field(default=42, ge=1, le=2_147_483_647)
+    seed: int | None = Field(default=None, ge=1, le=2_147_483_647)
     ph: float = Field(default=7.4, ge=1.0, le=13.0)
     include_visualization: bool = Field(default=True)
     include_pdbqt: bool = Field(default=False)
@@ -166,6 +166,15 @@ class BatchDockingRequest(DockingParams):
     smiles_list: list[str] = Field(..., min_length=1)
     include_visualization: bool = Field(default=False)
     idempotency_key: str | None = Field(default=None, max_length=128)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def nonblank_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("Empty idempotency key")
+        return value.strip()
 
     @field_validator("smiles_list")
     @classmethod
@@ -297,6 +306,13 @@ class ReceptorSearchRequest(_SearchModel):
     max_resolution: float | None = Field(default=3.5, gt=0.5, le=10.0)
     include_alphafold: bool = Field(default=True)
     limit: int = Field(default=5, ge=1, le=20)
+
+    @field_validator("organism_id", "max_resolution", mode="before")
+    @classmethod
+    def nullable_filter(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().lower() in {"", "null", "none"}:
+            return None
+        return value
 
     @field_validator("query")
     @classmethod

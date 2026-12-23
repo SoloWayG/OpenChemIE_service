@@ -34,7 +34,7 @@ _GRAPHQL = """query Receptors($ids: [String!]!) {
    rcsb_polymer_entity_container_identifiers { auth_asym_ids uniprot_ids }
    rcsb_entity_source_organism { ncbi_scientific_name }
   }
-  nonpolymer_entities { nonpolymer_comp { chem_comp { id formula_weight } } }
+  nonpolymer_entities { nonpolymer_comp { chem_comp { id formula_weight } rcsb_chem_comp_info { atom_count_heavy } } }
  }
 }"""
 
@@ -83,12 +83,18 @@ def _pdb(
 
     ligands = set()
     for entity in row.get("nonpolymer_entities") or []:
-        comp = (entity.get("nonpolymer_comp") or {}).get("chem_comp") or {}
+        component = entity.get("nonpolymer_comp") or {}
+        comp = component.get("chem_comp") or {}
+        heavy = (component.get("rcsb_chem_comp_info") or {}).get("atom_count_heavy")
         name = comp.get("id")
         if (
             name
             and name not in _EXCLUDED
-            and float(comp.get("formula_weight") or 0) >= 120
+            and (
+                heavy >= 6
+                if heavy is not None
+                else float(comp.get("formula_weight") or 0) >= 120
+            )
         ):
             ligands.add(name)
 
@@ -202,11 +208,18 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
         ]
         if organism:
             attempts.append(
-                (expression, "Removed organism filter. Verify the species.")
+                (
+                    expression + " AND reviewed:true",
+                    "Removed organism filter. Verify the species.",
+                )
+            )
+            attempts.append(
+                (
+                    expression,
+                    "Removed organism and reviewed-only filters. Verify the species.",
+                )
             )
         for query, warning in attempts:
-            if warning:
-                result.warnings.append(warning)
             data = await _json(
                 client,
                 base + "/search",
@@ -219,6 +232,8 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             )
             rows = data["results"]
             if rows:
+                if warning:
+                    result.warnings.append(warning)
                 return next(
                     (
                         row
@@ -290,12 +305,12 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
                 ids = await self._ids(client, target)
                 if req.include_alphafold:
                     af_id = f"AF-{target}-F1"
-            if result.query_type == "text" and not ids:
-                result.warnings.append(
-                    "Using RCSB full-text matches. Verify target identity."
-                )
+            if result.query_type == "text" and target is None and not ids:
                 ids = await self._ids(client, req.query, full_text=True)
-                target = None
+                if ids:
+                    result.warnings.append(
+                        "Using RCSB full-text matches. Verify target identity."
+                    )
 
         cacheable = True
         candidates = []
@@ -360,7 +375,9 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
     async def _search(
         self, request: ReceptorSearchRequest, kind: str
     ) -> ReceptorSearchResponse:
-        key = hashlib.sha256((kind + request.model_dump_json()).encode()).hexdigest()
+        key = hashlib.sha256(
+            ("v2:" + kind + request.model_dump_json()).encode()
+        ).hexdigest()
         path = self.settings.cache_dir / "search_cache" / f"{key}.json"
         timeout = self.settings.receptor_search_timeout_seconds
 

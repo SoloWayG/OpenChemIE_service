@@ -1,11 +1,13 @@
 import asyncio
 import json
 import os
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
+from app.config import Settings
 from app.errors import ReceptorFetchError, ReceptorNotFoundError
 from app.main import create_app
 from app.rcsb import AlphaFoldReceptorProvider, CompositeReceptorProvider
@@ -214,7 +216,8 @@ async def test_rank(backend):
     assert result.recommended_receptor_id == AF
     result = await service.search(ReceptorSearchRequest(query="ABL1", limit=1))
     assert result.recommended_receptor_id == AF
-    assert any(
+    assert not any("full-text" in w for w in result.warnings)
+    assert not any(
         json.loads(c.content)["query"]["service"] == "full_text"
         for c in calls
         if c.url.path.endswith("/query")
@@ -264,6 +267,19 @@ async def test_routes(tmp_settings, backend):
                 response.status_code == 200
                 and response.json()["data"]["recommended_receptor_id"] == "1IEP"
             )
+        for value in ("", " NuLL ", "NONE"):
+            query = {"query": "Mpro", "organism_id": value, "max_resolution": value}
+            response = await client.get("/receptors/search", params=query)
+            assert response.status_code == 200
+            post = await client.post(
+                "/receptors/search",
+                json=dict.fromkeys(("organism_id", "max_resolution"))
+                | {"query": "Mpro"},
+            )
+            assert post.json()["data"]["cache_hit"]
+        assert (
+            await client.get("/receptors/search?query=Mpro&organism_id=invalid")
+        ).status_code == 422
         assert (await client.get("/capabilities")).json()[
             "supported_receptor_sources"
         ] == ["rcsb", "alphafold"]
@@ -421,3 +437,79 @@ async def test_search_deadline(tmp_settings):
         await service.get_receptor_info("1IEP")
     await service.aclose()
     assert not service._active
+
+
+@pytest.mark.parametrize("found", [False, True])
+async def test_species_fallback_and_warning(
+    tmp_settings: Settings, found: bool
+) -> None:
+    queries: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/search"):
+            queries.append(request.url.params["query"])
+            return httpx.Response(200, json={"results": []})
+        if request.url.path.endswith("/query"):
+            assert json.loads(request.content)["query"]["service"] == "full_text"
+            return httpx.Response(
+                200, json={"result_set": [{"identifier": "1IEP"}] if found else []}
+            )
+        return httpx.Response(200, json={"data": {"entries": [entry("1IEP")]}})
+
+    service = ReceptorSearchService(tmp_settings, transport=httpx.MockTransport(handle))
+    result = await service.search(ReceptorSearchRequest(query="Mpro"))
+    assert len(queries) == 4 and queries[2] == queries[3] + " AND reviewed:true"
+    assert "organism_id" not in queries[2] and "organism_id" in queries[1]
+    assert any("full-text" in w for w in result.warnings) == found
+    assert bool(result.candidates) == found
+
+
+async def test_heavy_count_precedes_mass(tmp_settings: Settings) -> None:
+    row: dict[str, Any] = entry("1IEP")
+    for name, count, mass in [
+        ("WO4", 5, 247.8),
+        ("ABC", 6, 90),
+        ("XYZ", None, 120),
+        ("HEM", 20, 500),
+        ("GOL", 6, 150),
+    ]:
+        row["nonpolymer_entities"].append(
+            {
+                "nonpolymer_comp": {
+                    "chem_comp": {"id": name, "formula_weight": mass},
+                    "rcsb_chem_comp_info": {"atom_count_heavy": count},
+                }
+            }
+        )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert "atom_count_heavy" in json.loads(request.content)["query"]
+        return httpx.Response(200, json={"data": {"entries": [row]}})
+
+    service = ReceptorSearchService(tmp_settings, transport=httpx.MockTransport(handle))
+    result = await service.search(ReceptorSearchRequest(query="1IEP"))
+    assert result.candidates[0].cocrystal_ligands == ["ABC", "STI", "XYZ"]
+
+
+async def test_reviewed_species_match_stops_before_trembl(
+    tmp_settings: Settings,
+) -> None:
+    queries: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/search"):
+            queries.append(request.url.params["query"])
+            rows = [{"primaryAccession": "P00519"}] if len(queries) == 3 else []
+            return httpx.Response(200, json={"results": rows})
+        if request.url.path.endswith("/query"):
+            assert json.loads(request.content)["query"]["service"] == "text"
+            return httpx.Response(204)
+        assert request.url.path == "/api/prediction/P00519"
+        return httpx.Response(200, json=[MODEL])
+
+    service = ReceptorSearchService(tmp_settings, transport=httpx.MockTransport(handle))
+    result = await service.search(ReceptorSearchRequest(query="Mpro"))
+    assert len(queries) == 3 and queries[-1].endswith(" AND reviewed:true")
+    assert result.recommended_receptor_id == AF
+    assert "Removed organism filter. Verify the species." in result.warnings
+    assert "Removed reviewed-only filter." not in result.warnings

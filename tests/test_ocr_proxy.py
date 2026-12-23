@@ -300,3 +300,89 @@ def test_ocr_routes_remain_registered() -> None:
         "/docking/",
     }
     assert expected.issubset(paths)
+
+
+@pytest.mark.parametrize(
+    "route,field,method",
+    [
+        (
+            "extract_reactions_from_pdf",
+            "pdf_file",
+            "extract_reactions_from_figures_in_pdf",
+        ),
+        ("extract_reactions_from_figure", "image", "extract_reactions_from_figures"),
+        (
+            "extract_molecules_from_pdf",
+            "pdf_file",
+            "extract_molecule_corefs_from_figures_in_pdf",
+        ),
+        (
+            "extract_molecules_from_figure",
+            "image",
+            "extract_molecule_corefs_from_figures",
+        ),
+        ("convert_image_to_smiles", "image_file", "predict_image"),
+    ],
+)
+def test_ocr_keeps_event_loop_responsive(
+    monkeypatch: pytest.MonkeyPatch, route: str, field: str, method: str
+) -> None:
+    import asyncio
+    import threading
+    from unittest.mock import Mock
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def predict(argument: object) -> dict[str, str] | list[object]:
+        started.set()
+        assert release.wait(5)
+        if field == "pdf_file":
+            assert isinstance(argument, str) and Path(argument).read_bytes() == b"data"
+        return {"smiles": "CCO"} if method == "predict_image" else []
+
+    monkeypatch.setattr(main, "cv2", Mock(imdecode=Mock(return_value=object())))
+    model = Mock()
+    setattr(model, method, predict)
+    monkeypatch.setattr(
+        main,
+        "molscribe_model" if method == "predict_image" else "openchemie_model",
+        model,
+    )
+    upload = (
+        ("i.pdf", b"data", "application/pdf")
+        if field == "pdf_file"
+        else ("i.png", b"data", "image/png")
+    )
+    monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking.internal")
+
+    async def scenario() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=main.app), base_url="http://test"
+        ) as api:
+            _patch_async_client(
+                monkeypatch, lambda _: httpx.Response(200, json={"success": True})
+            )
+            task = asyncio.create_task(
+                api.post(
+                    f"/{route}/",
+                    files={field: upload},
+                )
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                async with asyncio.timeout(2):
+                    assert (await api.get("/health")).status_code == 200
+                    assert (await api.post("/docking/")).status_code == 200
+                assert not task.done()
+            finally:
+                release.set()
+            assert (await task).json()["success"]
+            setattr(model, method, Mock(side_effect=RuntimeError("inference failed")))
+            failure = await api.post(f"/{route}/", files={field: upload})
+            assert (
+                failure.status_code == 500
+                and failure.json()["error"] == "inference failed"
+            )
+
+    asyncio.run(scenario())

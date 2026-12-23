@@ -60,6 +60,10 @@ def parse_docked_pdbqt(pdbqt_text: str) -> ParsedDockingOutput:
                     raise EngineRuntimeError(
                         "Malformed PDBQT: nested MODEL without ENDMDL"
                     )
+                if line.split() != ["MODEL", str(len(blocks) + 1)]:
+                    raise EngineRuntimeError(
+                        "Malformed PDBQT: expected sequential MODEL numbers starting at 1"
+                    )
                 current = [line]
             elif line.startswith("ENDMDL"):
                 if current is None:
@@ -69,6 +73,10 @@ def parse_docked_pdbqt(pdbqt_text: str) -> ParsedDockingOutput:
                 current = None
             elif current is not None:
                 current.append(line)
+            elif re.match(
+                r"^\s*(?:ATOM\b|HETATM\b|REMARK\s+VINA\s+RESULT\b)", line, re.IGNORECASE
+            ):
+                raise EngineRuntimeError("Malformed PDBQT: pose data outside MODEL")
         if current is not None:
             raise EngineRuntimeError("Malformed PDBQT: unterminated MODEL block")
     else:
@@ -160,6 +168,7 @@ def validate_input_ligand_pdbqt(
     has_root = False
     has_endroot = False
     atom_count = 0
+    depth = branch_count = 0
     torsdof: int | None = None
 
     for line in pdbqt_text.splitlines():
@@ -168,13 +177,17 @@ def validate_input_ligand_pdbqt(
             has_root = True
         elif stripped == "ENDROOT":
             has_endroot = True
+        elif stripped.startswith("BRANCH"):
+            branch_count += 1
+            depth += 1
+        elif stripped.startswith("ENDBRANCH"):
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unexpected ENDBRANCH")
         elif stripped.startswith("TORSDOF"):
-            parts = stripped.split()
-            if len(parts) >= 2:
-                try:
-                    torsdof = int(parts[1])
-                except ValueError as exc:
-                    raise ValueError(f"Invalid TORSDOF line: {line!r}") from exc
+            if torsdof is not None or not re.fullmatch(r"TORSDOF\s+[0-9]+", stripped):
+                raise ValueError(f"Invalid TORSDOF line: {line!r}")
+            torsdof = int(stripped.split()[1])
         elif line.startswith(("ATOM  ", "HETATM")):
             atom_count += 1
             if len(line) < 54:
@@ -193,7 +206,9 @@ def validate_input_ligand_pdbqt(
     if atom_count == 0:
         raise ValueError("Ligand PDBQT contains zero atoms")
 
-    torsions = torsdof if torsdof is not None else 0
+    if depth:
+        raise ValueError("Unclosed BRANCH")
+    torsions = max(torsdof or 0, branch_count)
     if max_atoms is not None and atom_count > max_atoms:
         raise ValueError(f"Ligand has {atom_count} atoms, exceeding limit {max_atoms}")
     if max_torsions is not None and torsions > max_torsions:

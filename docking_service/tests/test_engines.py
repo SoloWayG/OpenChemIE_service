@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -214,3 +215,108 @@ async def test_router_grid_limit_and_controlled_fallback(
             options=opts,
             deadline_monotonic=time.monotonic() + 20.0,
         )
+
+
+@pytest.mark.parametrize("energy", [0.001, 3.0])
+def test_energy_precision(
+    tmp_settings: Settings, tmp_path: Path, energy: float
+) -> None:
+    for engine in (UniDockGpuEngine(tmp_settings), VinaCpuEngine(tmp_settings)):
+        cmd = engine.build_command(
+            receptor_pdbqt=tmp_path / "rec",
+            ligands=[_sample_ligand(tmp_path)],
+            pocket=PocketInfo(
+                source="explicit_box",
+                center=(0.0,) * 3,
+                size=(20.0,) * 3,
+                grid_points=60**3,
+            ),
+            out_dir=tmp_path,
+            options=EngineRunOptions("vina", 5, energy, 42),
+        )[0]
+        assert float(cmd[cmd.index("--energy_range") + 1]) == energy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output", [None, "", "bad", "valid"])
+async def test_gpu_zero_or_partial(
+    tmp_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output: str | None,
+) -> None:
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(
+        gpu_available=True,
+        gpu_version="1",
+        gpu_name="GPU",
+        gpu_error=None,
+        cpu_available=True,
+        cpu_version="1",
+        cpu_error=None,
+    )
+    proc = AsyncMock()
+    proc.return_value.returncode = 0
+    monkeypatch.setattr("app.engines.unidock_gpu.run_subprocess_with_cleanup", proc)
+    cpu = AsyncMock(return_value=_ok_result("vina"))
+    monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
+    ligands = [_sample_ligand(tmp_path, i) for i in range(2)]
+    if output is not None:
+        out = tmp_path / "gpu_out"
+        out.mkdir()
+        (out / f"{ligands[0].stem}_out.pdbqt").write_text(
+            "MODEL 1\nREMARK VINA RESULT: -8 0 0\nATOM      1  C1  UNL     1       1.000   2.000   3.000\nENDMDL\n"
+            if output == "valid"
+            else output
+        )
+
+    async def execute(backend: Literal["gpu", "auto"]) -> EngineBatchResult:
+        return (
+            await router.execute(
+                backend=backend,
+                receptor_pdbqt=tmp_path / "rec",
+                ligands=ligands,
+                pocket=PocketInfo(
+                    source="explicit_box",
+                    center=(0.0,) * 3,
+                    size=(20.0,) * 3,
+                    grid_points=60**3,
+                ),
+                work_dir=tmp_path,
+                options=EngineRunOptions("vina", 5, 3.0, 42),
+                deadline_monotonic=time.monotonic() + 10,
+            )
+        ).batch_result
+
+    result = await execute("auto")
+    if output == "valid":
+        assert result.outcomes[0].parsed and result.outcomes[1].error
+        cpu.assert_not_awaited()
+    else:
+        assert result.engine_name == "vina"
+        with pytest.raises(EngineRuntimeError) as err:
+            await execute("gpu")
+        assert err.value.error_code == "gpu_empty_output"
+        cpu.assert_awaited_once()
+
+
+@pytest.mark.parametrize("count", [48, 49])
+def test_branch_limit_reaches_gpu_guard(
+    tmp_settings: Settings, tmp_path: Path, count: int
+) -> None:
+    from app.engines.unidock_gpu import gpu_incompatibility
+    from app.pdbqt_parser import validate_input_ligand_pdbqt
+
+    text = (
+        "ROOT\nATOM      1  C1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 C\nENDROOT\n"
+        + "BRANCH 1 2\nENDBRANCH 1 2\n" * count
+        + "TORSDOF 0"
+    )
+    atoms, torsions = validate_input_ligand_pdbqt(text)
+    pocket = PocketInfo(
+        source="explicit_box", center=(0.0,) * 3, size=(20.0,) * 3, grid_points=60**3
+    )
+    reason = gpu_incompatibility(
+        tmp_settings, pocket, [_sample_ligand(tmp_path, atoms=atoms, tors=torsions)]
+    )
+    assert bool(reason) == (count > tmp_settings.gpu_max_ligand_torsions)
