@@ -20,7 +20,7 @@ from .errors import (
 )
 from .ligand_prep import PreparedLigand, prepare_ligand_sync
 from .pocket import resolve_pocket
-from .rcsb import RCSBReceptorProvider, ReceptorProvider
+from .rcsb import CompositeReceptorProvider, ReceptorProvider
 from .receptor_prep import ReceptorCacheManager
 from .schemas import (
     BatchDockingData,
@@ -48,7 +48,7 @@ class DockingOrchestrator:
         router: EngineRouter | None = None,
     ) -> None:
         self.settings = settings
-        self.provider = provider or RCSBReceptorProvider(settings)
+        self.provider = provider or CompositeReceptorProvider(settings)
         self.receptor_cache = receptor_cache or ReceptorCacheManager(settings)
         self.router = router or EngineRouter(settings)
         self._prep_pool = ThreadPoolExecutor(

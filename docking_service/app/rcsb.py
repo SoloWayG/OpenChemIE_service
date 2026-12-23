@@ -14,7 +14,7 @@ import httpx
 
 from .config import Settings
 from .errors import ReceptorFetchError, ReceptorNotFoundError
-from .schemas import validate_pdb_id
+from .schemas import validate_pdb_id, validate_receptor_id
 from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
@@ -69,8 +69,8 @@ def _validate_structure_payload(payload: bytes, fmt: str) -> None:
         raise ValueError("Parsed structure contains zero atoms")
 
 
-class RCSBReceptorProvider(SingleFlight[RawStructure], ReceptorProvider):
-    """Downloads mmCIF (preferred) or PDB from RCSB with true single-flight validated disk cache."""
+class _CachedProvider(SingleFlight[RawStructure], ReceptorProvider):
+    """Downloads mmCIF (preferred) or PDB with true single-flight validated disk cache."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -101,7 +101,7 @@ class RCSBReceptorProvider(SingleFlight[RawStructure], ReceptorProvider):
     async def fetch_structure(
         self, pdb_id: str, *, force_refresh: bool = False
     ) -> RawStructure:
-        clean_id = validate_pdb_id(pdb_id)
+        clean_id = self._validate_id(pdb_id)
 
         async def fill() -> RawStructure:
             if not force_refresh:
@@ -115,6 +115,17 @@ class RCSBReceptorProvider(SingleFlight[RawStructure], ReceptorProvider):
                 return await self._download_and_cache(clean_id)
 
         return await self._share(clean_id, fill)
+
+    @staticmethod
+    @abstractmethod
+    def _validate_id(value: str) -> str: ...
+
+    @abstractmethod
+    async def _download_and_cache(self, pdb_id: str) -> RawStructure: ...
+
+
+class RCSBReceptorProvider(_CachedProvider):
+    _validate_id = staticmethod(validate_pdb_id)
 
     async def _download_and_cache(self, pdb_id: str) -> RawStructure:
         base_url = self._settings.rcsb_base_url.rstrip("/")
@@ -188,3 +199,107 @@ class RCSBReceptorProvider(SingleFlight[RawStructure], ReceptorProvider):
             f"Failed to download PDB entry '{pdb_id}' from RCSB: {last_error or 'unknown error'}",
             details={"pdb_id": pdb_id, "last_error": last_error},
         )
+
+
+async def prediction(
+    client: httpx.AsyncClient, settings: Settings, receptor_id: str
+) -> dict:
+    accession = receptor_id.split("-")[1]
+    url = f"{settings.alphafold_api_url.rstrip('/')}/prediction/{accession}"
+    try:
+        response = await client.get(url)
+        if response.status_code == 404:
+            raise ReceptorNotFoundError(f"No AlphaFold prediction for {receptor_id}")
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("Expected prediction list")
+        for row in rows:
+            identifier = row.get("entryId") or row.get("modelEntityId")
+            if identifier == receptor_id:
+                return row
+        if rows and not any(r.get("entryId") or r.get("modelEntityId") for r in rows):
+            if (
+                receptor_id.endswith("-F1")
+                and rows[0].get("uniprotAccession") == accession
+            ):
+                return rows[0]
+            raise ValueError("Missing prediction identifiers")
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+        raise ReceptorFetchError(
+            f"Invalid AlphaFold response for {receptor_id}"
+        ) from exc
+    raise ReceptorNotFoundError(f"No AlphaFold prediction for {receptor_id}")
+
+
+class AlphaFoldReceptorProvider(_CachedProvider):
+    @staticmethod
+    def _validate_id(value: str) -> str:
+        clean = validate_receptor_id(value)
+        if not clean.startswith("AF-"):
+            raise ValueError("Expected AlphaFold ID")
+        return clean
+
+    async def _download_and_cache(self, pdb_id: str) -> RawStructure:
+        async with httpx.AsyncClient(
+            timeout=self._settings.rcsb_timeout_seconds
+        ) as client:
+            row = await prediction(client, self._settings, pdb_id)
+            failure = None
+            missing = False
+            for ext in ("cif", "pdb"):
+                url = row.get(ext + "Url")
+                if not url:
+                    continue
+                try:
+                    parsed = httpx.URL(url)
+                    api = httpx.URL(self._settings.alphafold_api_url)
+                    if parsed.scheme not in ("http", "https") or (
+                        parsed.scheme,
+                        parsed.host,
+                        parsed.port,
+                    ) != (api.scheme, api.host, api.port):
+                        raise ValueError("Unexpected AlphaFold download origin")
+                    resp = await client.get(parsed)
+                    if resp.status_code == 404:
+                        missing = True
+                        continue
+                    resp.raise_for_status()
+                    await asyncio.to_thread(
+                        _validate_structure_payload, resp.content, ext
+                    )
+                except (
+                    httpx.HTTPError,
+                    httpx.InvalidURL,
+                    TypeError,
+                    ValueError,
+                    RuntimeError,
+                ) as exc:
+                    failure = exc
+                    continue
+                path = self._raw_cache_dir / f"{pdb_id}.{ext}"
+                await asyncio.to_thread(_atomic_write_bytes, path, resp.content)
+                return RawStructure(
+                    pdb_id, path, ext, hashlib.sha256(resp.content).hexdigest(), False
+                )
+            if missing and failure is None:
+                raise ReceptorNotFoundError(f"No structure for {pdb_id}")
+            raise ReceptorFetchError(
+                f"No valid AlphaFold structure for {pdb_id}"
+            ) from failure
+
+
+class CompositeReceptorProvider(ReceptorProvider):
+    def __init__(self, settings: Settings) -> None:
+        self.rcsb = RCSBReceptorProvider(settings)
+        self.alphafold = AlphaFoldReceptorProvider(settings)
+
+    async def fetch_structure(
+        self, pdb_id: str, *, force_refresh: bool = False
+    ) -> RawStructure:
+        clean = validate_receptor_id(pdb_id)
+        provider = self.alphafold if clean.startswith("AF-") else self.rcsb
+        return await provider.fetch_structure(clean, force_refresh=force_refresh)
+
+    async def aclose(self) -> None:
+        await asyncio.gather(self.rcsb.aclose(), self.alphafold.aclose())

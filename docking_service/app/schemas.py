@@ -18,12 +18,19 @@ PocketModeChoice = Literal[
 
 
 def validate_pdb_id(value: str) -> str:
-    cleaned = value.strip().upper()
-    if not PDB_ID_RE.fullmatch(cleaned):
+    if not PDB_ID_RE.fullmatch(value):
         raise ValueError(
             "pdb_id must be a 4-character alphanumeric RCSB PDB identifier"
         )
-    return cleaned
+    return value.upper()
+
+
+def validate_receptor_id(value: str) -> str:
+    if re.fullmatch(r"AF-[A-Z0-9]{6,10}-F[0-9]+", value, re.ASCII | re.I):
+        return value.upper()
+    if not PDB_ID_RE.fullmatch(value):
+        raise ValueError("Expected a four-character PDB ID or AF-<accession>-F<number>")
+    return value.upper()
 
 
 class PocketSpec(BaseModel):
@@ -141,7 +148,7 @@ class DockingBody(DockingParams):
     @field_validator("pdb_id")
     @classmethod
     def _check_pdb(cls, value: str | None) -> str | None:
-        return None if value is None else validate_pdb_id(value)
+        return None if value is None else validate_receptor_id(value)
 
 
 class DockingRequest(DockingParams):
@@ -151,7 +158,7 @@ class DockingRequest(DockingParams):
     @field_validator("pdb_id")
     @classmethod
     def _check_pdb(cls, value: str) -> str:
-        return validate_pdb_id(value)
+        return validate_receptor_id(value)
 
 
 class BatchDockingRequest(DockingParams):
@@ -170,7 +177,7 @@ class BatchDockingRequest(DockingParams):
     @field_validator("pdb_id")
     @classmethod
     def _check_pdb(cls, value: str) -> str:
-        return validate_pdb_id(value)
+        return validate_receptor_id(value)
 
 
 class PoseResult(BaseModel):
@@ -277,3 +284,54 @@ class JobStatusResponse(BaseModel):
     result: BatchDockingData | None = None
     error: str | None = None
     error_code: str | None = None
+
+
+class _SearchModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class ReceptorSearchRequest(_SearchModel):
+    query: str = Field(..., min_length=1, max_length=256)
+    organism_id: int | None = Field(default=9606, ge=1)
+    prefer_holo: bool = Field(default=True)
+    max_resolution: float | None = Field(default=3.5, gt=0.5, le=10.0)
+    include_alphafold: bool = Field(default=True)
+    limit: int = Field(default=5, ge=1, le=20)
+
+    @field_validator("query")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Empty search query")
+        return value.strip()
+
+
+class ReceptorCandidate(_SearchModel):
+    receptor_id: str
+    source: Literal["rcsb", "alphafold"]
+    title: str | None = None
+    uniprot_id: str | None = None
+    gene_names: list[str] = Field(default_factory=list)
+    organism: str | None = None
+    experimental_method: str | None = None
+    resolution_angstrom: float | None = None
+    release_date: str | None = None
+    is_holo: bool = False
+    cocrystal_ligands: list[str] = Field(default_factory=list)
+    chains: list[str] = Field(default_factory=list)
+    mean_plddt: float | None = None
+    score: float
+    recommended_pocket_mode: Literal["cocrystal_ligand", "fpocket"]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ReceptorSearchResponse(_SearchModel):
+    query: str
+    query_type: Literal["pdb_id", "uniprot_id", "alphafold_id", "text"]
+    uniprot_id: str | None = None
+    protein_name: str | None = None
+    recommended_receptor_id: str | None = None
+    candidates: list[ReceptorCandidate] = Field(default_factory=list)
+    cache_hit: bool = False
+    timings_ms: dict[str, float] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)

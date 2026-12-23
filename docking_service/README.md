@@ -77,4 +77,18 @@ CUDA_ARCHS="80;89;90;120" docker compose -f docker-compose.docking.yml --profile
 
 - `JobManager` is in-memory and requires `--workers 1`.
 - Ligand `ph` parameter currently applies to receptor protonation (`receptor_prep.ph`); ligand preparation preserves input SMILES protonation state and emits an explicit warning if a non-7.4 `ph` is passed.
-- Receptor sources in v1 are RCSB 4-character `pdb_id` entries; universal protein search (UniProt + RCSB Search + AlphaFold DB) is planned for v2.
+- Docking accepts RCSB PDB and AlphaFold DB IDs in the existing `pdb_id` field.
+
+## Receptor search
+
+Use `GET /receptors/search?query=ABL1` or `POST /receptors/search` with
+`{"query":"ABL1","organism_id":9606,"prefer_holo":true,"limit":5}`.
+Search accepts protein names, genes, UniProt accessions, digit-leading PDB IDs
+and AlphaFold IDs. Set `organism_id` to null in JSON for all species. Check
+warnings for relaxed filters. Resolution above the requested maximum is penalized.
+Holo status is an entry-level ligand heuristic. Verify the binding site and chain.
+
+Use `GET /receptors/1IEP` or `GET /receptors/AF-P00519-F1` for direct lookup.
+Pass the recommended ID as `pdb_id` for single or batch docking. Predicted
+structures have no co-crystallized ligand. Choose fpocket or an explicit pocket.
+Search results are cached for 24 hours by default (`DOCKING_RECEPTOR_SEARCH_CACHE_TTL_SECONDS`).

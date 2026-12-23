@@ -55,6 +55,14 @@ class Settings(BaseSettings):
     cache_dir: Path = Field(default=Path("/var/cache/docking"))
     work_root: Path = Field(default=Path("/tmp/docking_jobs"))
     rcsb_timeout_seconds: float = Field(default=30.0, ge=2.0, le=120.0)
+    uniprot_base_url: str = Field(default="https://rest.uniprot.org")
+    rcsb_search_url: str = Field(default="https://search.rcsb.org/rcsbsearch/v2/query")
+    rcsb_graphql_url: str = Field(default="https://data.rcsb.org/graphql")
+    alphafold_api_url: str = Field(default="https://alphafold.ebi.ac.uk/api")
+    receptor_search_timeout_seconds: float = Field(default=20.0, ge=2.0, le=120.0)
+    receptor_search_cache_ttl_seconds: float = Field(
+        default=86400.0, ge=60.0, le=604800.0
+    )
     rcsb_retries: int = Field(default=2, ge=0, le=5)
     rcsb_base_url: str = Field(default="https://files.rcsb.org/download")
 

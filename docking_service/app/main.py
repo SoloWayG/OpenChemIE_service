@@ -14,6 +14,7 @@ from . import __version__
 from .config import Settings, get_settings
 from .errors import DockingServiceError, InputValidationError
 from .jobs import JobManager
+from .receptor_search import ReceptorSearchService
 from .schemas import (
     ApiEnvelope,
     BatchDockingRequest,
@@ -21,7 +22,8 @@ from .schemas import (
     DockingRequest,
     JobStatusResponse,
     JobSubmissionResponse,
-    validate_pdb_id,
+    ReceptorSearchRequest,
+    validate_receptor_id,
 )
 from .service import DockingOrchestrator
 
@@ -88,7 +90,7 @@ def _merge_legacy_and_body(
         )
     if pdb_id_q is not None and body is not None and body.pdb_id is not None:
         try:
-            clean_q = validate_pdb_id(pdb_id_q)
+            clean_q = validate_receptor_id(pdb_id_q)
         except ValueError as exc:
             raise InputValidationError(str(exc), error_code="invalid_pdb_id") from exc
         if clean_q != body.pdb_id:
@@ -127,11 +129,13 @@ def create_app(
     settings: Settings | None = None,
     *,
     orchestrator: DockingOrchestrator | None = None,
+    search_service: ReceptorSearchService | None = None,
 ) -> FastAPI:
     cfg = settings or get_settings()
     logging.basicConfig(level=getattr(logging, cfg.log_level.upper(), logging.INFO))
 
     orch = orchestrator or DockingOrchestrator(cfg)
+    search = search_service or ReceptorSearchService(cfg)
     job_manager = JobManager(cfg, orch)
 
     @asynccontextmanager
@@ -144,13 +148,17 @@ def create_app(
             try:
                 await job_manager.shutdown()
             finally:
-                await orch.aclose()
+                try:
+                    await orch.aclose()
+                finally:
+                    await search.aclose()
 
     app = FastAPI(
         title="Standalone Molecular Docking Service",
         version=__version__,
         lifespan=lifespan,
     )
+    app.state.search_service = search
     app.state.settings = cfg
     app.state.orchestrator = orch
     app.state.job_manager = job_manager
@@ -216,12 +224,40 @@ def create_app(
         }
         return JSONResponse(status_code=200 if engines else 503, content=payload)
 
+    @app.post("/receptors/search")
+    async def search_receptors(body: ReceptorSearchRequest) -> ApiEnvelope:
+        result = await search.search(body)
+        return ApiEnvelope(
+            success=True,
+            message="Search completed",
+            data=result.model_dump(mode="json"),
+        )
+
+    @app.get("/receptors/search")
+    async def search_query(
+        params: Annotated[ReceptorSearchRequest, Query()],
+    ) -> ApiEnvelope:
+        return await search_receptors(params)
+
+    @app.get("/receptors/{receptor_id:path}")
+    async def receptor_info(receptor_id: str) -> ApiEnvelope:
+        try:
+            clean = validate_receptor_id(receptor_id)
+        except ValueError as exc:
+            raise InputValidationError(str(exc), error_code="invalid_pdb_id") from exc
+        result = await search.get_receptor_info(clean)
+        return ApiEnvelope(
+            success=True, message="Receptor found", data=result.model_dump(mode="json")
+        )
+
     @app.get("/capabilities")
     async def capabilities() -> dict[str, Any]:
         caps = orch.router.capabilities
         return {
             "service_version": __version__,
             "default_backend": cfg.default_backend,
+            "receptor_search": True,
+            "supported_receptor_sources": ["rcsb", "alphafold"],
             "engines": {
                 "unidock": {
                     "available": caps.gpu_available,
@@ -264,7 +300,7 @@ def create_app(
         ] = None,
         pdb_id: Annotated[
             str | None,
-            Query(description="4-char RCSB PDB ID (legacy query mode)"),
+            Query(description="RCSB PDB or AlphaFold DB ID (legacy query mode)"),
         ] = None,
         body: Annotated[DockingBody | None, Body()] = None,
     ) -> JSONResponse:
