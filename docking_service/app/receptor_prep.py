@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,11 @@ from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
 
-RECEPTOR_CACHE_SCHEMA_VERSION = "v3"
+RECEPTOR_CACHE_SCHEMA_VERSION = "v4"
+_MAX_SKIPPED_BAD_RESIDUES = 10
+_MEEKO_BAD_RESIDUE_KEY_RE = re.compile(
+    r"corresponding to key\s+([A-Za-z0-9]*:-?\d+[A-Za-z]?)"
+)
 
 # Standard amino acids + DNA/RNA
 STANDARD_POLYMER_RESIDUES: frozenset[str] = frozenset(
@@ -494,16 +499,34 @@ def _run_pdbfixer_on_pdb_string(
     }
 
 
+def _strip_pdb_residue_keys(pdb_text: str, residue_keys: set[str]) -> str:
+    """Remove ATOM/HETATM/ANISOU lines belonging to any `<chain>:<resseq><icode>` key."""
+    if not residue_keys:
+        return pdb_text
+    return "".join(
+        line
+        for line in pdb_text.splitlines(keepends=True)
+        if not (
+            line.startswith(("ATOM  ", "HETATM", "ANISOU"))
+            and len(line) >= 26
+            and f"{line[21:22].strip()}:{line[22:26].strip()}{line[26:27].strip() if len(line) >= 27 else ''}"
+            in residue_keys
+        )
+    )
+
+
 def _convert_receptor_with_meeko(
     pdb_text: str,
     warnings: list[str],
-) -> str:
+) -> tuple[str, list[str]]:
     """Convert protonated receptor PDB string to PDBQT using Meeko 0.9.0 Polymer API."""
     from meeko import PDBQTWriterLegacy, Polymer
 
+    skipped_bad_residues: list[str] = []
+    current_pdb_text = pdb_text
     try:
         polymer = Polymer.from_pdb_string(
-            pdb_text,
+            current_pdb_text,
             default_altloc="A",
             allow_bad_res=False,
         )
@@ -515,18 +538,50 @@ def _convert_receptor_with_meeko(
         warnings.append(
             f"Meeko strict receptor prep failed ({first_exc}); retried with allow_bad_res=True"
         )
-        try:
-            polymer = Polymer.from_pdb_string(
-                pdb_text,
-                default_altloc="A",
-                allow_bad_res=True,
-                forgive_extra_bonds=True,
-            )
-        except Exception as second_exc:
+        polymer = None
+        last_exc: Exception = first_exc
+        for _ in range(_MAX_SKIPPED_BAD_RESIDUES + 1):
+            try:
+                polymer = Polymer.from_pdb_string(
+                    current_pdb_text,
+                    default_altloc="A",
+                    allow_bad_res=True,
+                    forgive_extra_bonds=True,
+                )
+                break
+            except Exception as retry_exc:
+                last_exc = retry_exc
+                match = _MEEKO_BAD_RESIDUE_KEY_RE.search(str(retry_exc))
+                if (
+                    match is None
+                    or match.group(1) in skipped_bad_residues
+                    or len(skipped_bad_residues) >= _MAX_SKIPPED_BAD_RESIDUES
+                ):
+                    raise ReceptorPrepError(
+                        f"Meeko receptor preparation failed: {retry_exc}",
+                        error_code="meeko_receptor_failed",
+                    ) from retry_exc
+                bad_key = match.group(1)
+                next_pdb_text = _strip_pdb_residue_keys(current_pdb_text, {bad_key})
+                if next_pdb_text == current_pdb_text:
+                    raise ReceptorPrepError(
+                        f"Meeko receptor preparation failed: {retry_exc}",
+                        error_code="meeko_receptor_failed",
+                    ) from retry_exc
+                skipped_bad_residues.append(bad_key)
+                current_pdb_text = next_pdb_text
+                logger.warning(
+                    "Meeko failed to build residue %s (%s); stripped residue from PDB and retrying (%d/%d)",
+                    bad_key,
+                    retry_exc,
+                    len(skipped_bad_residues),
+                    _MAX_SKIPPED_BAD_RESIDUES,
+                )
+        if polymer is None:
             raise ReceptorPrepError(
-                f"Meeko receptor preparation failed: {second_exc}",
+                f"Meeko receptor preparation failed: {last_exc}",
                 error_code="meeko_receptor_failed",
-            ) from second_exc
+            ) from last_exc
 
     pdbqt_result = PDBQTWriterLegacy.write_string_from_polymer(polymer)
     if isinstance(pdbqt_result, tuple):
@@ -539,7 +594,7 @@ def _convert_receptor_with_meeko(
             "Meeko produced an empty receptor PDBQT",
             error_code="empty_receptor_pdbqt",
         )
-    return pdbqt_text
+    return pdbqt_text, skipped_bad_residues
 
 
 def _receptor_cache_key(raw: RawStructure, options: ReceptorPrepOptions) -> str:
@@ -598,7 +653,17 @@ def _prepare_receptor_sync(
         fixed_pdb_text = clean_pdb_text
         prep_report["pdbfixer_used"] = False
 
-    receptor_pdbqt_text = _convert_receptor_with_meeko(fixed_pdb_text, warnings)
+    receptor_pdbqt_text, skipped_bad_residues = _convert_receptor_with_meeko(
+        fixed_pdb_text, warnings
+    )
+    if skipped_bad_residues:
+        fixed_pdb_text = _strip_pdb_residue_keys(
+            fixed_pdb_text, set(skipped_bad_residues)
+        )
+        prep_report["skipped_bad_residues"] = skipped_bad_residues
+        warnings.append(
+            f"Skipped {len(skipped_bad_residues)} malformed residue(s) during Meeko receptor prep: {skipped_bad_residues}"
+        )
 
     # Reconcile kept_cofactors against residues actually retained in final receptor PDBQT
     # (Meeko allow_bad_res=True fallback may drop untemplated cofactors like HEM/FAD/NAD).

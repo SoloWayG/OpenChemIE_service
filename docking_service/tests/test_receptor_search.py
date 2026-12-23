@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+
 from app.errors import ReceptorFetchError, ReceptorNotFoundError
 from app.main import create_app
 from app.rcsb import AlphaFoldReceptorProvider, CompositeReceptorProvider

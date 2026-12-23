@@ -723,7 +723,7 @@ def test_dropped_cofactor_removed_before_hash(
     monkeypatch.setattr(
         receptor_prep,
         "_convert_receptor_with_meeko",
-        Mock(return_value=cof.replace("A 500", "B 500") + protein),
+        Mock(return_value=(cof.replace("A 500", "B 500") + protein, [])),
     )
     raw = RawStructure("1IEP", tmp_path / "raw.pdb", "pdb", "hash", False)
     rec = receptor_prep._prepare_receptor_sync(
@@ -811,3 +811,113 @@ async def test_probe_with_fine_spacing(monkeypatch: pytest.MonkeyPatch) -> None:
         == pockets.compute_grid_points(box.size, cfg.default_spacing)
         <= cfg.gpu_max_grid_points
     )
+
+
+def test_meeko_iterative_bad_residue_deletion_and_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    from app.errors import ReceptorPrepError
+
+    good_pdb = _minimal_pdb_bytes().decode()
+    bad_line_1 = "ATOM     10  NZ  LYS B 262       1.000   2.000   3.000  1.00 20.00           N\n"
+    bad_line_2 = "ATOM     11  CA  SER A 100A      2.000   2.000   3.000  1.00 20.00           C\n"
+    combined_pdb = good_pdb.replace("TER\n", bad_line_1 + bad_line_2 + "TER\n")
+
+    seen_pdbs: list[str] = []
+
+    class _FakePolymer:
+        @staticmethod
+        def from_pdb_string(
+            pdb_string: str,
+            *,
+            default_altloc: str = "A",
+            allow_bad_res: bool = False,
+            forgive_extra_bonds: bool = False,
+        ) -> object:
+            seen_pdbs.append(pdb_string)
+            if not allow_bad_res:
+                raise RuntimeError("strict prep failed")
+            if "LYS B 262" in pdb_string:
+                raise RuntimeError(
+                    "unable to build rdkit mol for residue LYS corresponding to key B:262"
+                )
+            if "SER A 100A" in pdb_string:
+                raise RuntimeError(
+                    "unable to build rdkit mol for residue SER corresponding to key A:100A"
+                )
+            return object()
+
+    class _FakeWriter:
+        @staticmethod
+        def write_string_from_polymer(_polymer: object) -> tuple[str, bool, str]:
+            return good_pdb, True, ""
+
+    fake_meeko = types.SimpleNamespace(
+        Polymer=_FakePolymer, PDBQTWriterLegacy=_FakeWriter, __version__="0.9.0"
+    )
+    monkeypatch.setitem(sys.modules, "meeko", fake_meeko)
+
+    warnings: list[str] = []
+    pdbqt, skipped = receptor_prep._convert_receptor_with_meeko(combined_pdb, warnings)
+    assert "ATOM" in pdbqt
+    assert skipped == ["B:262", "A:100A"]
+    assert len(seen_pdbs) == 4
+    assert "LYS B 262" not in seen_pdbs[2] and "SER A 100A" in seen_pdbs[2]
+    assert "LYS B 262" not in seen_pdbs[3] and "SER A 100A" not in seen_pdbs[3]
+
+    # Verify _prepare_receptor_sync strips skipped residues from clean_receptor.pdb and hashes match
+    clean = Mock()
+    clean.make_pdb_string.return_value = combined_pdb
+    monkeypatch.setattr(receptor_prep.gemmi, "read_structure", Mock())
+    monkeypatch.setattr(
+        receptor_prep,
+        "_extract_structure_inventory",
+        Mock(return_value=(clean, [], {}, [], {}, [])),
+    )
+    raw = RawStructure("2HZI", tmp_path / "raw.pdb", "pdb", "hash", False)
+    rec = receptor_prep._prepare_receptor_sync(
+        raw, ReceptorPrepOptions(run_pdbfixer=False), tmp_path, "key"
+    )
+    clean_bytes = rec.clean_pdb_path.read_bytes()
+    assert b"LYS B 262" not in clean_bytes
+    assert b"SER A 100A" not in clean_bytes
+    assert b"ALA A   1" in clean_bytes
+    assert rec.prep_report["skipped_bad_residues"] == ["B:262", "A:100A"]
+    assert any("Skipped 2 malformed residue" in w for w in rec.warnings)
+    assert (
+        json.loads((tmp_path / "meta.json").read_bytes())["clean_pdb_sha256"]
+        == hashlib.sha256(clean_bytes).hexdigest()
+    )
+
+    # Cap enforcement: >10 distinct failing residues must raise ReceptorPrepError
+    many_bad_lines = "".join(
+        f"ATOM   {100 + i:4d}  CA  LYS A{i:4d}       1.000   2.000   3.000  1.00 20.00           C\n"
+        for i in range(1, 15)
+    )
+    many_bad_pdb = good_pdb.replace("TER\n", many_bad_lines + "TER\n")
+    counter = 0
+
+    class _TooManyBadPolymer:
+        @staticmethod
+        def from_pdb_string(*_args: object, **_kwargs: object) -> object:
+            nonlocal counter
+            counter += 1
+            raise RuntimeError(
+                f"unable to build rdkit mol for residue LYS corresponding to key A:{counter}"
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "meeko",
+        types.SimpleNamespace(
+            Polymer=_TooManyBadPolymer, PDBQTWriterLegacy=_FakeWriter
+        ),
+    )
+    with pytest.raises(ReceptorPrepError) as exc_info:
+        receptor_prep._convert_receptor_with_meeko(many_bad_pdb, [])
+    assert exc_info.value.error_code == "meeko_receptor_failed"
+    # 1 strict attempt + 11 fallback attempts (0..10 skipped keys -> stops before 11th)
+    assert counter == 12
