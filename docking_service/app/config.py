@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -46,8 +47,8 @@ class Settings(BaseSettings):
     # Uni-Dock 1.2.0 hard GPU grid point buffer limit (81^3 = 531,441)
     gpu_max_grid_points: int = Field(default=531_441, ge=1, le=531_441)
     # Uni-Dock 1.2.0 MaxConfig ligand bounds
-    gpu_max_ligand_atoms: int = Field(default=300, ge=1)
-    gpu_max_ligand_torsions: int = Field(default=48, ge=1)
+    gpu_max_ligand_atoms: int = Field(default=300, ge=1, le=300)
+    gpu_max_ligand_torsions: int = Field(default=48, ge=1, le=48)
     default_seed: int = Field(default=42, ge=1)
 
     # Storage & caching
@@ -60,6 +61,21 @@ class Settings(BaseSettings):
     # Startup GPU self-test
     run_gpu_self_test: bool = Field(default=True)
     gpu_self_test_timeout_seconds: float = Field(default=45.0, ge=5.0, le=180.0)
+
+    @field_validator("default_spacing", mode="before")
+    @classmethod
+    def _spacing(cls, v: object) -> float:
+        if not isinstance(v, (str, float, int)):
+            raise ValueError("Invalid spacing")
+        value = float(v)
+        if not math.isfinite(value):
+            raise ValueError("Spacing must be finite")
+        return round(value, 4)
+
+    @field_validator("cache_dir", "work_root", mode="after")
+    @classmethod
+    def _absolute_path(cls, v: Path) -> Path:
+        return v.expanduser().resolve()
 
 
 def get_settings() -> Settings:

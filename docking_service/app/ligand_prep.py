@@ -7,6 +7,8 @@ import os
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
+from weakref import WeakValueDictionary
 
 import rdkit
 from rdkit import Chem
@@ -36,7 +38,9 @@ ALLOWED_LIGAND_ATOMIC_NUMS: frozenset[int] = frozenset(
     }
 )
 
-LIGAND_CACHE_SCHEMA_VERSION = "v2"
+LIGAND_CACHE_SCHEMA_VERSION = "v3"
+_cache_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
+_locks_guard = Lock()
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{uuid.uuid4().hex}"
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_bytes(text.encode("utf-8"))
         os.replace(tmp, path)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -137,35 +141,58 @@ def prepare_ligand_sync(
 
     canonical_smiles = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
 
+    if cache_dir is None:
+        return _prepare_canonical(
+            raw_smiles, canonical_smiles, seed, input_warnings, None
+        )
+    key = _build_ligand_cache_key(canonical_smiles, seed)
+    with _locks_guard:
+        lock = _cache_locks.setdefault(key, Lock())
+    with lock:
+        return _prepare_canonical(
+            raw_smiles,
+            canonical_smiles,
+            seed,
+            input_warnings,
+            cache_dir / "prepared_ligands" / f"{key}.json",
+        )
+
+
+def _prepare_canonical(
+    raw_smiles: str,
+    canonical_smiles: str,
+    seed: int,
+    input_warnings: list[str],
+    cache_file: Path | None,
+) -> PreparedLigand:
     # Check disk cache (includes isomeric canonical SMILES, seed, RDKit & Meeko versions)
-    cache_file: Path | None = None
-    if cache_dir is not None:
-        cache_key = _build_ligand_cache_key(canonical_smiles, seed)
-        cache_file = cache_dir / "prepared_ligands" / f"{cache_key}.json"
-        if cache_file.is_file():
-            try:
-                cached = json.loads(cache_file.read_text(encoding="utf-8"))
-                if cached.get("canonical_smiles") != canonical_smiles:
-                    raise ValueError("canonical_smiles mismatch in ligand cache")
-                pdbqt_text = cached["pdbqt_text"]
-                atom_count, torsion_count = validate_input_ligand_pdbqt(pdbqt_text)
-                prep_warnings_cached = list(cached.get("warnings") or [])
-                merged_warnings = list(
-                    dict.fromkeys([*input_warnings, *prep_warnings_cached])
-                )
-                return PreparedLigand(
-                    smiles=raw_smiles,
-                    canonical_smiles=canonical_smiles,
-                    pdbqt_text=pdbqt_text,
-                    atom_count=atom_count,
-                    torsion_count=torsion_count,
-                    cache_hit=True,
-                    warnings=merged_warnings,
-                )
-            except Exception as exc:
-                logger.warning("Ignoring corrupt ligand cache %s: %s", cache_file, exc)
+    if cache_file is not None and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if cached.get("canonical_smiles") != canonical_smiles:
+                raise ValueError("canonical_smiles mismatch in ligand cache")
+            pdbqt_text = cached["pdbqt_text"]
+            atom_count, torsion_count = validate_input_ligand_pdbqt(pdbqt_text)
+            prep_warnings_cached = list(cached.get("warnings") or [])
+            merged_warnings = list(
+                dict.fromkeys([*input_warnings, *prep_warnings_cached])
+            )
+            return PreparedLigand(
+                smiles=raw_smiles,
+                canonical_smiles=canonical_smiles,
+                pdbqt_text=pdbqt_text,
+                atom_count=atom_count,
+                torsion_count=torsion_count,
+                cache_hit=True,
+                warnings=merged_warnings,
+            )
+        except Exception as exc:
+            logger.warning("Ignoring corrupt ligand cache %s: %s", cache_file, exc)
 
     prep_warnings: list[str] = []
+    mol = Chem.MolFromSmiles(canonical_smiles)
+    if mol is None:
+        raise LigandPrepError("Invalid canonical SMILES", error_code="invalid_smiles")
     mol_h = Chem.AddHs(mol)
 
     params = AllChem.ETKDGv3()

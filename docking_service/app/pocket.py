@@ -20,6 +20,10 @@ _SCORE_RE = re.compile(r"^\s*Score\s*:\s*([+-]?\d+(?:\.\d+)?)")
 _DRUGGABILITY_RE = re.compile(r"^\s*Druggability\s+Score\s*:\s*([+-]?\d+(?:\.\d+)?)")
 
 
+def rounded_box(values: tuple[float, float, float]) -> tuple[float, float, float]:
+    return round(values[0], 3), round(values[1], 3), round(values[2], 3)
+
+
 def compute_grid_points(size: tuple[float, float, float], spacing: float) -> int:
     """Compute grid point count for Vina/Uni-Dock affinity map buffer checking."""
     nx = math.ceil(size[0] / spacing) + 1
@@ -191,8 +195,8 @@ async def _detect_pocket_fpocket(
         center, size, warnings = _coords_to_box(
             coords,
             padding=min(padding, 6.0),
-            min_size=20.0,
-            max_size=30.0,
+            min_size=min(20.0, settings.max_box_size_angstrom),
+            max_size=min(30.0, settings.max_box_size_angstrom),
         )
         grid_pts = compute_grid_points(size, settings.default_spacing)
         return PocketInfo(
@@ -242,19 +246,13 @@ async def resolve_pocket(
                 warnings.append(
                     f"Large explicit box size_{axis}={dim:.1f} A may reduce sampling efficiency"
                 )
-        grid_pts = compute_grid_points(spec.size, settings.default_spacing)
+        center = rounded_box(spec.center)
+        size = rounded_box(spec.size)
+        grid_pts = compute_grid_points(size, settings.default_spacing)
         return PocketInfo(
             source="explicit_box",
-            center=(
-                round(spec.center[0], 3),
-                round(spec.center[1], 3),
-                round(spec.center[2], 3),
-            ),
-            size=(
-                round(spec.size[0], 3),
-                round(spec.size[1], 3),
-                round(spec.size[2], 3),
-            ),
+            center=center,
+            size=size,
             grid_points=grid_pts,
             warnings=warnings,
         )

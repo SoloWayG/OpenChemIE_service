@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import shutil
 import tempfile
@@ -9,6 +10,7 @@ from pathlib import Path
 from ..config import Settings
 from ..errors import EngineRuntimeError
 from ..pdbqt_parser import parse_docked_pdbqt
+from ..pocket import compute_grid_points, rounded_box
 from ..schemas import PocketInfo, SearchModeChoice
 from .base import (
     DockingEngine,
@@ -46,6 +48,24 @@ ATOM      4  H1  UNL     1       7.960   6.330   5.000  1.00  0.00     0.000 HD
 ENDROOT
 TORSDOF 0
 """
+
+
+def gpu_incompatibility(
+    settings: Settings, pocket: PocketInfo, ligands: list[LigandInputItem]
+) -> str | None:
+    """Return incompatibility reason if workload exceeds Uni-Dock 1.2.0 GPU hard limits."""
+    grid = compute_grid_points(rounded_box(pocket.size), settings.default_spacing)
+    if grid > settings.gpu_max_grid_points:
+        return (
+            f"box_exceeds_gpu_grid_limit: {grid} grid points > "
+            f"Uni-Dock 1.2.0 max {settings.gpu_max_grid_points} (81^3)"
+        )
+    for lig in ligands:
+        if lig.atom_count > settings.gpu_max_ligand_atoms:
+            return f"ligand_exceeds_gpu_atom_limit: {lig.atom_count} > {settings.gpu_max_ligand_atoms}"
+        if lig.torsion_count > settings.gpu_max_ligand_torsions:
+            return f"ligand_exceeds_gpu_torsion_limit: {lig.torsion_count} > {settings.gpu_max_ligand_torsions}"
+    return None
 
 
 class UniDockGpuEngine(DockingEngine):
@@ -135,11 +155,19 @@ class UniDockGpuEngine(DockingEngine):
                 rec_path.write_text(_SELF_TEST_RECEPTOR_PDBQT, encoding="utf-8")
                 lig_path.write_text(_SELF_TEST_LIGAND_PDBQT, encoding="utf-8")
 
+                spacing = self._settings.default_spacing
+                limit = self._settings.gpu_max_grid_points
+                intervals = min(78, math.floor(math.cbrt(limit)) - 1)
+                dim = max(4.0, min(14.0, math.floor(intervals * spacing * 1000) / 1000))
+                size = (dim, dim, dim)
+                points = compute_grid_points(size, spacing)
+                if points > limit:
+                    raise EngineRuntimeError("GPU grid limit too small for self-test")
                 pocket = PocketInfo(
                     source="explicit_box",
                     center=(3.0, 2.0, 2.0),
-                    size=(14.0, 14.0, 14.0),
-                    grid_points=39 * 39 * 39,
+                    size=size,
+                    grid_points=points,
                 )
                 opts = EngineRunOptions(
                     scoring="vina",
@@ -188,10 +216,13 @@ class UniDockGpuEngine(DockingEngine):
         if not ligands:
             raise ValueError("ligands must not be empty")
 
+        reason = gpu_incompatibility(self._settings, pocket, ligands)
+        if reason:
+            raise EngineRuntimeError(reason)
         cmd = [
             self._settings.unidock_bin,
             "--receptor",
-            str(receptor_pdbqt),
+            str(receptor_pdbqt.resolve()),
             "--scoring",
             options.scoring,
             "--center_x",
@@ -231,10 +262,10 @@ class UniDockGpuEngine(DockingEngine):
         cmd.append("--gpu_batch")
         expected_outputs: dict[int, Path] = {}
         for lig in ligands:
-            cmd.append(str(lig.pdbqt_path))
+            cmd.append(str(lig.pdbqt_path.resolve()))
             expected_outputs[lig.index] = out_dir / f"{lig.stem}_out.pdbqt"
 
-        cmd.extend(["--dir", str(out_dir)])
+        cmd.extend(["--dir", str(out_dir.resolve())])
         return cmd, effective_search_mode, effective_exhaustiveness, expected_outputs
 
     async def dock_batch(

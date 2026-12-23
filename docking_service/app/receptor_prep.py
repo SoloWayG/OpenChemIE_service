@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import gemmi
 
@@ -17,10 +18,11 @@ from .config import Settings
 from .errors import ReceptorPrepError
 from .rcsb import RawStructure
 from .schemas import ReceptorPrepOptions
+from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
 
-RECEPTOR_CACHE_SCHEMA_VERSION = "v2"
+RECEPTOR_CACHE_SCHEMA_VERSION = "v3"
 
 # Standard amino acids + DNA/RNA
 STANDARD_POLYMER_RESIDUES: frozenset[str] = frozenset(
@@ -197,7 +199,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{uuid.uuid4().hex}"
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_bytes(text.encode("utf-8"))
         os.replace(tmp, path)
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -621,6 +623,16 @@ def _prepare_receptor_sync(
                 dropped_cof.append(entry)
         prep_report["kept_cofactors"] = retained_cof
         if dropped_cof:
+            dropped = set(dropped_cof)
+            fixed_pdb_text = "".join(
+                line
+                for line in fixed_pdb_text.splitlines(keepends=True)
+                if not (
+                    line.startswith(("ATOM  ", "HETATM"))
+                    and f"{line[21:22].strip()}:{line[17:20].strip().upper()}:{line[22:26].strip()}"
+                    in dropped
+                )
+            )
             prep_report["dropped_cofactors"] = dropped_cof
             warnings.append(
                 f"Cofactor(s) {dropped_cof} lacked Meeko templates and were omitted from receptor PDBQT"
@@ -743,13 +755,14 @@ def _load_cached_receptor(
         return None
 
 
-class ReceptorCacheManager:
+class ReceptorCacheManager(SingleFlight[PreparedReceptor]):
     """True single-flight per-key receptor preparation cache."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._base_dir = settings.cache_dir / "prepared_receptors"
-        self._inflight: dict[str, asyncio.Task[PreparedReceptor]] = {}
+        super().__init__(min(2, settings.prep_workers))
+        self._writers: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def prepare(
         self, raw: RawStructure, options: ReceptorPrepOptions
@@ -757,31 +770,29 @@ class ReceptorCacheManager:
         rhash = _receptor_cache_key(raw, options)
         entry_dir = self._base_dir / f"{raw.pdb_id}_{rhash}"
 
-        cached = _load_cached_receptor(
-            entry_dir, expected_pdb_id=raw.pdb_id, expected_hash=rhash
-        )
-        if cached is not None:
-            return cached
+        async def fill() -> PreparedReceptor:
+            # A cancelled writer can still be publishing files in its worker thread.
+            lock = self._writers.setdefault(rhash, asyncio.Lock())
+            async with lock:
+                cached = await asyncio.to_thread(
+                    _load_cached_receptor,
+                    entry_dir,
+                    expected_pdb_id=raw.pdb_id,
+                    expected_hash=rhash,
+                )
+                if cached is not None:
+                    return cached
+                async with self._slots:
+                    worker = asyncio.create_task(
+                        asyncio.to_thread(
+                            _prepare_receptor_sync, raw, options, entry_dir, rhash
+                        )
+                    )
+                    try:
+                        return await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        # Keep the semaphore and key until the non-interruptible thread exits.
+                        await asyncio.gather(worker, return_exceptions=True)
+                        raise
 
-        task = self._inflight.get(rhash)
-        if task is None or task.done():
-            task = asyncio.create_task(
-                asyncio.to_thread(
-                    _prepare_receptor_sync, raw, options, entry_dir, rhash
-                ),
-                name=f"receptor-prep-{raw.pdb_id}-{rhash[:8]}",
-            )
-            self._inflight[rhash] = task
-
-            def _on_done(
-                done_task: asyncio.Task[PreparedReceptor], key: str = rhash
-            ) -> None:
-                if self._inflight.get(key) is done_task:
-                    self._inflight.pop(key, None)
-                if not done_task.cancelled():
-                    _ = done_task.exception()
-
-            task.add_done_callback(_on_done)
-
-        # Shield so disconnecting one caller never aborts or duplicates shared cache fill
-        return await asyncio.shield(task)
+        return await self._share(rhash, fill)

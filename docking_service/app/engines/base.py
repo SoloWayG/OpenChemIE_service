@@ -63,18 +63,18 @@ class EngineBatchResult:
 
 
 def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
     if os.name == "posix":
         try:
             os.killpg(proc.pid, signal.SIGKILL)
             return
         except ProcessLookupError:
             return
-        except Exception as exc:
+        except PermissionError as exc:
             logger.warning(
                 "os.killpg(%s) failed (%s); falling back to proc.kill()", proc.pid, exc
             )
+    if proc.returncode is not None:
+        return
     try:
         proc.kill()
     except ProcessLookupError:
@@ -89,6 +89,7 @@ async def _terminate_and_reap(
 
     _kill_process_tree(proc)
     deadline = time.monotonic() + reap_timeout
+    cancelled_during_reap = False
     wait_task: asyncio.Task[int] | None = None
     try:
         while proc.returncode is None:
@@ -99,13 +100,14 @@ async def _terminate_and_reap(
                     proc.pid,
                     reap_timeout,
                 )
-                return
+                break
             if wait_task is None:
                 wait_task = asyncio.create_task(proc.wait())
             try:
                 await asyncio.wait_for(asyncio.shield(wait_task), timeout=remaining)
-                return
+                break
             except asyncio.CancelledError:
+                cancelled_during_reap = True
                 # Shield reap from nested cancellation so TemporaryDirectory is not removed under live child
                 continue
             except TimeoutError:
@@ -114,22 +116,14 @@ async def _terminate_and_reap(
                     proc.pid,
                     reap_timeout,
                 )
-                return
+                break
             except Exception:
-                return
+                break
     finally:
         if wait_task is not None and not wait_task.done():
             wait_task.cancel()
-        if proc.stdout is not None:
-            try:
-                proc.stdout.feed_eof()
-            except Exception:
-                pass
-        if proc.stderr is not None:
-            try:
-                proc.stderr.feed_eof()
-            except Exception:
-                pass
+    if cancelled_during_reap:
+        raise asyncio.CancelledError
 
 
 async def run_subprocess_with_cleanup(

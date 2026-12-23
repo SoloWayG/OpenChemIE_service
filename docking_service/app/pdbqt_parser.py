@@ -11,7 +11,7 @@ _VINA_RESULT_RE = re.compile(
     r"^\s*REMARK\s+VINA\s+RESULT:\s+"
     r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)\s+"
     r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)\s+"
-    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)",
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)\s*$",
     re.IGNORECASE,
 )
 
@@ -99,11 +99,11 @@ def parse_docked_pdbqt(pdbqt_text: str) -> ParsedDockingOutput:
                         f"Non-finite coordinates in docked pose model {idx}"
                     )
                 atom_count += 1
-            elif (
-                score_match is None
-                and "REMARK" in line
-                and "VINA RESULT" in line.upper()
-            ):
+            elif re.match(r"^\s*REMARK\s+VINA\s+RESULT\b", line, re.IGNORECASE):
+                if score_match is not None:
+                    raise EngineRuntimeError(
+                        f"Duplicate REMARK VINA RESULT in model {idx}"
+                    )
                 score_match = _VINA_RESULT_RE.match(line)
                 if score_match is None:
                     raise EngineRuntimeError(

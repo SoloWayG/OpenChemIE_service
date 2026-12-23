@@ -21,12 +21,20 @@ from app.service import DockingOrchestrator
 
 IMATINIB_SMILES = "Cc1ccc(NC(=O)c2ccc(CN3CCN(C)CC3)cc2)cc1Nc1nccc(-c2cccnc2)n1"
 
+NILOTINIB_SMILES = (
+    "Cc1cn(-c2cc(NC(=O)c3ccc(C)c(Nc4nccc(-c5cccnc5)n4)c3)cc(C(F)(F)F)c2)cn1"
+)
+assert (
+    Chem.MolToInchiKey(Chem.MolFromSmiles(NILOTINIB_SMILES))
+    == "HHZIURLSWUIHRB-UHFFFAOYSA-N"
+)
+
 DRUG_LIKE_PANEL = [
     IMATINIB_SMILES,
     "COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1",  # Gefitinib
     "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC",  # Erlotinib
     "Cc1nc(Nc2ncc(C(=O)Nc3c(C)cccc3Cl)s2)cc(N2CCN(CCO)CC2)n1",  # Dasatinib
-    "Cc1ccc(C(=O)Nc2cccc(C(F)(F)F)c2)cc1Nc1nc(-c2cccnc2)nc2nn(C)cc12",  # Nilotinib
+    NILOTINIB_SMILES,  # RCSB NIL
     "CN(C)C/C=C/C(=O)Nc1cc2c(Nc3ccc(F)c(Cl)c3)ncnc2cc1O[C@H]1CCOC1",  # Afatinib
     "CC(=O)Oc1ccccc1C(=O)O",  # Aspirin
     "CC(C)Cc1ccc(C(C)C(=O)O)cc1",  # Ibuprofen
@@ -91,6 +99,8 @@ def _heavy_atom_rmsd_vs_crystal(docked_pdbqt: str, crystal_mol: Chem.Mol) -> flo
     # Symmetry-aware heavy-atom MCS RMSD (no superposition — real redocking pose RMSD!)
     from rdkit.Chem import rdFMCS
 
+    crystal_mol = Chem.RemoveAllHs(crystal_mol, sanitize=False)
+    docked_mol = Chem.RemoveAllHs(docked_mol, sanitize=False)
     mcs = rdFMCS.FindMCS(
         [crystal_mol, docked_mol],
         ringMatchesRingOnly=False,
@@ -98,11 +108,17 @@ def _heavy_atom_rmsd_vs_crystal(docked_pdbqt: str, crystal_mol: Chem.Mol) -> flo
         atomCompare=rdFMCS.AtomCompare.CompareElements,
         bondCompare=rdFMCS.BondCompare.CompareAny,
     )
+    c_heavy = crystal_mol.GetNumHeavyAtoms()
+    d_heavy = docked_mol.GetNumHeavyAtoms()
+    if not (0 < mcs.numAtoms == c_heavy == d_heavy):
+        raise ValueError(
+            f"Incomplete heavy-atom match: MCS={mcs.numAtoms}, crystal={c_heavy}, docked={d_heavy}"
+        )
     patt = Chem.MolFromSmarts(mcs.smartsString)
     c_matches = crystal_mol.GetSubstructMatches(patt, uniquify=False)
     d_match = docked_mol.GetSubstructMatch(patt)
     if not c_matches or not d_match:
-        return -1.0
+        raise ValueError("No complete atom mapping for RMSD")
 
     c_conf = crystal_mol.GetConformer()
     d_conf = docked_mol.GetConformer()
@@ -255,7 +271,7 @@ async def run_benchmark() -> None:
             "timings_ms": res_fp.metadata.timings_ms.model_dump(),
         }
 
-        orch.shutdown()
+        await orch.aclose()
         print(json.dumps(report, indent=2))
 
 

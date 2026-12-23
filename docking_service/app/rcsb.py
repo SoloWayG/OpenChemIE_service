@@ -15,6 +15,7 @@ import httpx
 from .config import Settings
 from .errors import ReceptorFetchError, ReceptorNotFoundError
 from .schemas import validate_pdb_id
+from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +69,13 @@ def _validate_structure_payload(payload: bytes, fmt: str) -> None:
         raise ValueError("Parsed structure contains zero atoms")
 
 
-class RCSBReceptorProvider(ReceptorProvider):
+class RCSBReceptorProvider(SingleFlight[RawStructure], ReceptorProvider):
     """Downloads mmCIF (preferred) or PDB from RCSB with true single-flight validated disk cache."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._raw_cache_dir = settings.cache_dir / "raw_structures"
-        self._inflight: dict[str, asyncio.Task[RawStructure]] = {}
+        super().__init__(4)
 
     def _lookup_cached(self, pdb_id: str) -> RawStructure | None:
         for ext in ("cif", "pdb"):
@@ -101,33 +102,19 @@ class RCSBReceptorProvider(ReceptorProvider):
         self, pdb_id: str, *, force_refresh: bool = False
     ) -> RawStructure:
         clean_id = validate_pdb_id(pdb_id)
-        if not force_refresh:
-            cached = self._lookup_cached(clean_id)
-            if cached is not None:
-                return cached
 
-        task = self._inflight.get(clean_id)
-        if task is None or task.done():
-            if force_refresh:
+        async def fill() -> RawStructure:
+            if not force_refresh:
+                cached = await asyncio.to_thread(self._lookup_cached, clean_id)
+                if cached is not None:
+                    return cached
+            else:
                 for ext in ("cif", "pdb"):
                     (self._raw_cache_dir / f"{clean_id}.{ext}").unlink(missing_ok=True)
-            task = asyncio.create_task(
-                self._download_and_cache(clean_id), name=f"rcsb-fetch-{clean_id}"
-            )
-            self._inflight[clean_id] = task
+            async with self._slots:
+                return await self._download_and_cache(clean_id)
 
-            def _on_done(
-                done_task: asyncio.Task[RawStructure], key: str = clean_id
-            ) -> None:
-                if self._inflight.get(key) is done_task:
-                    self._inflight.pop(key, None)
-                if not done_task.cancelled():
-                    _ = done_task.exception()
-
-            task.add_done_callback(_on_done)
-
-        # Shield so one disconnecting caller never aborts the shared single-flight fill
-        return await asyncio.shield(task)
+        return await self._share(clean_id, fill)
 
     async def _download_and_cache(self, pdb_id: str) -> RawStructure:
         base_url = self._settings.rcsb_base_url.rstrip("/")

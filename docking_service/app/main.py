@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, TypeVar
 
@@ -29,13 +29,20 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
-async def _run_with_disconnect_cancel(request: Request, coro: Awaitable[T]) -> T:
+async def _run_with_disconnect_cancel(
+    request: Request, coro: Coroutine[Any, Any, T]
+) -> T:
     """Run docking coroutine while monitoring client disconnect to cancel and kill subprocesses."""
-    work_task: asyncio.Task[T] = asyncio.create_task(coro)  # type: ignore[arg-type]
+    work_task: asyncio.Task[T] = asyncio.create_task(coro)
 
     async def _watch_disconnect() -> None:
         while not work_task.done():
-            if await request.is_disconnected():
+            try:
+                disconnected = await request.is_disconnected()
+            except Exception as exc:
+                logger.debug("Disconnect watcher stopped: %s", exc)
+                return
+            if disconnected:
                 logger.warning(
                     "Client disconnected mid-request; cancelling active docking task"
                 )
@@ -50,7 +57,7 @@ async def _run_with_disconnect_cancel(request: Request, coro: Awaitable[T]) -> T
         watcher.cancel()
         try:
             await watcher
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception):
             pass
         if not work_task.done():
             work_task.cancel()
@@ -128,14 +135,16 @@ def create_app(
     job_manager = JobManager(cfg, orch)
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI):
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         orch.cleanup_orphaned_workdirs()
         await orch.router.startup_probe()
         try:
             yield
         finally:
-            await job_manager.shutdown()
-            orch.shutdown()
+            try:
+                await job_manager.shutdown()
+            finally:
+                await orch.aclose()
 
     app = FastAPI(
         title="Standalone Molecular Docking Service",

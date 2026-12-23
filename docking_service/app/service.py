@@ -71,6 +71,20 @@ class DockingOrchestrator:
             )
         return removed
 
+    async def aclose(self) -> None:
+        try:
+            await asyncio.gather(
+                *(
+                    close()
+                    for owner in (self.provider, self.receptor_cache)
+                    if (close := getattr(owner, "aclose", None)) is not None
+                )
+            )
+        finally:
+            await asyncio.to_thread(
+                self._prep_pool.shutdown, wait=True, cancel_futures=True
+            )
+
     def shutdown(self) -> None:
         self._prep_pool.shutdown(wait=False, cancel_futures=True)
 
@@ -143,6 +157,14 @@ class DockingOrchestrator:
         loop = asyncio.get_running_loop()
         deadline_loop = loop.time() + budget
         deadline = time.monotonic() + budget
+
+        def check_deadline() -> None:
+            if time.monotonic() > deadline:
+                raise EngineTimeoutError(
+                    f"Docking request exceeded total timeout of {budget:.1f}s",
+                    details={"timeout_seconds": budget, "pdb_id": request.pdb_id},
+                )
+
         effective_backend = request.backend or self.settings.default_backend
         timings = TimingsMs()
         warnings: list[str] = []
@@ -312,8 +334,10 @@ class DockingOrchestrator:
                         # Optional visualization generation (read clean receptor PDB once)
                         t_viz = time.perf_counter_ns()
                         rec_pdb_text = (
-                            receptor.clean_pdb_path.read_text(
-                                encoding="utf-8", errors="replace"
+                            await asyncio.to_thread(
+                                receptor.clean_pdb_path.read_text,
+                                encoding="utf-8",
+                                errors="replace",
                             )
                             if request.include_visualization
                             else ""
@@ -335,9 +359,13 @@ class DockingOrchestrator:
                                 continue
 
                             parsed = eng_item.parsed
+                            if request.include_visualization:
+                                check_deadline()
                             viz_b64 = (
-                                build_docking_visualization_b64(
-                                    rec_pdb_text, parsed.raw_pdbqt
+                                await asyncio.to_thread(
+                                    build_docking_visualization_b64,
+                                    rec_pdb_text,
+                                    parsed.raw_pdbqt,
                                 )
                                 if request.include_visualization
                                 else None
@@ -388,7 +416,7 @@ class DockingOrchestrator:
             timings_ms=timings,
             warnings=warnings,
         )
-        return BatchDockingData(
+        result = BatchDockingData(
             pdb_id=receptor.pdb_id,
             total=len(final_outcomes),
             succeeded=succeeded,
@@ -396,3 +424,5 @@ class DockingOrchestrator:
             results=final_outcomes,
             metadata=metadata,
         )
+        check_deadline()
+        return result

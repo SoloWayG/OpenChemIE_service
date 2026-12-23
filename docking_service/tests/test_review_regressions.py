@@ -3,27 +3,37 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import gemmi
 import httpx
 import pytest
+from benchmark_docking import _heavy_atom_rmsd_vs_crystal
+from fastapi import Request
 from pydantic import ValidationError
+from rdkit import Chem
 
+from app import ligand_prep, receptor_prep, service
+from app import pocket as pockets
 from app.config import Settings
+from app.engines import base
 from app.engines.base import EngineRunOptions, LigandInputItem
-from app.engines.router import EngineRouter, RouterCapabilities
+from app.engines.router import EngineRouter, RoutedDockingResult, RouterCapabilities
 from app.engines.unidock_gpu import UniDockGpuEngine
 from app.engines.vina_cpu import VinaCpuEngine
 from app.errors import EngineRuntimeError, EngineTimeoutError
 from app.jobs import JobManager
 from app.ligand_prep import prepare_ligand_sync
-from app.main import create_app
+from app.main import _run_with_disconnect_cancel, create_app
 from app.pdbqt_parser import parse_docked_pdbqt
 from app.rcsb import RawStructure, RCSBReceptorProvider
 from app.receptor_prep import (
+    PreparedReceptor,
+    ReceptorCacheManager,
     _extract_structure_inventory,
     _load_cached_receptor,
 )
@@ -170,14 +180,14 @@ async def test_rcsb_single_flight_survives_first_caller_disconnect(
 
     t1 = asyncio.create_task(provider.fetch_structure("1IEP"))
     await started.wait()
+    t2 = asyncio.create_task(provider.fetch_structure("1IEP"))
+    await asyncio.sleep(0)
+    assert provider._inflight["1IEP"].waiters == 2
     # Disconnect caller 1 mid-download
     t1.cancel()
     with pytest.raises(asyncio.CancelledError):
         await t1
 
-    # Caller 2 joins the SAME in-flight download (no duplicate fetch)
-    t2 = asyncio.create_task(provider.fetch_structure("1IEP"))
-    await asyncio.sleep(0.02)
     assert download_calls == 1
     release.set()
     res = await t2
@@ -450,3 +460,354 @@ async def test_router_semaphore_released_and_timeout_does_not_leak_permit(
 
     # Permit must be intact (value == 1)
     assert router._gpu_sem._value == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_broken_disconnect_probe(cancel: bool) -> None:
+    request = Mock(spec=Request)
+    request.is_disconnected = AsyncMock(side_effect=RuntimeError("receive failed"))
+    finished = asyncio.Event()
+    release = asyncio.Event()
+
+    async def work() -> int:
+        try:
+            await release.wait()
+            return 42
+        finally:
+            finished.set()
+
+    task = asyncio.create_task(_run_with_disconnect_cancel(request, work()))
+    async with asyncio.timeout(2):
+        while not request.is_disconnected.await_count:
+            await asyncio.sleep(0)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            assert await task == 42
+    assert finished.is_set()
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_timeout_reap(
+    tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = Mock(spec=asyncio.subprocess.Process, returncode=None)
+    monkeypatch.setattr(base, "_kill_process_tree", Mock())
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait() -> int:
+        started.set()
+        await release.wait()
+        proc.returncode = -9
+        return -9
+
+    proc.wait = wait
+
+    async def timeout(_: BatchDockingRequest) -> BatchDockingData:
+        await base._terminate_and_reap(proc)
+        raise EngineTimeoutError("timeout")
+
+    orch = DockingOrchestrator(tmp_settings)
+    monkeypatch.setattr(orch, "dock_batch", timeout)
+    jm = JobManager(tmp_settings, orch)
+    job = jm.submit_batch_job(BatchDockingRequest(pdb_id="1IEP", smiles_list=["CC"]))
+    await asyncio.wait_for(started.wait(), 2)
+    cancel = asyncio.create_task(jm.cancel_job(job.job_id))
+    await asyncio.sleep(0)
+    release.set()
+    status = await cancel
+    assert proc.returncode == -9
+    assert (status.status, status.error_code) == ("cancelled", "job_cancelled")
+    await orch.aclose()
+
+
+def test_kill_group_after_parent_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = Mock(pid=77, returncode=0)
+    os_mock = Mock()
+    os_mock.name = "posix"
+    monkeypatch.setattr(base, "os", os_mock)
+    monkeypatch.setattr(base, "signal", Mock(SIGKILL=9))
+    base._kill_process_tree(proc)
+    os_mock.killpg.assert_called_once_with(77, 9)
+    proc.kill.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", [True, False])
+@pytest.mark.parametrize("prepare", [True, False])
+async def test_last_waiter_and_close(
+    tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch, close: bool, prepare: bool
+) -> None:
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def worker(*args: object) -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+
+    async def download(_: str) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    provider = RCSBReceptorProvider(tmp_settings)
+    cache = ReceptorCacheManager(tmp_settings)
+    monkeypatch.setattr(provider, "_download_and_cache", download)
+    monkeypatch.setattr(receptor_prep, "_receptor_cache_key", lambda *_: "key")
+    monkeypatch.setattr(receptor_prep, "_prepare_receptor_sync", worker)
+    raw = RawStructure("1IEP", tmp_settings.cache_dir, "pdb", "hash", False)
+    owner = cache if prepare else provider
+    caller = asyncio.create_task(
+        cache.prepare(raw, ReceptorPrepOptions())
+        if prepare
+        else provider.fetch_structure("1IEP")
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task = next(iter(owner._inflight.values())).task
+        if close:
+            closing = asyncio.create_task(owner.aclose())
+            await asyncio.sleep(0)
+        else:
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+        assert task.cancelling() and not owner._inflight
+        if prepare:
+            assert not task.done()
+    finally:
+        release.set()
+    if close:
+        await closing
+    else:
+        await owner.aclose()
+    assert task.cancelled()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+
+def test_settings_limits() -> None:
+    cfg = Settings(
+        default_spacing=0.375049, cache_dir=Path("cache"), work_root=Path("work")
+    )
+    assert cfg.default_spacing == 0.375
+    assert cfg.cache_dir == Path("cache").resolve() and cfg.work_root.is_absolute()
+    with pytest.raises(ValidationError):
+        Settings(gpu_max_ligand_atoms=301)
+    with pytest.raises(ValidationError):
+        Settings(gpu_max_ligand_torsions=49)
+    with pytest.raises(ValidationError):
+        Settings(default_spacing=float("nan"))
+
+
+@pytest.mark.asyncio
+async def test_grid_rounding_and_direct_guard(tmp_path: Path) -> None:
+    cfg = Settings()
+    spec = PocketSpec(mode="explicit_box", center=(0.0004,) * 3, size=(30.0004,) * 3)
+    box = await pockets.resolve_pocket(Mock(), spec, cfg, timeout_seconds=1)
+    assert box.grid_points == 81**3 and box.center == (0.0,) * 3
+    box = box.model_copy(update={"size": (30.001,) * 3, "grid_points": 1})
+    with pytest.raises(EngineRuntimeError, match="grid_limit"):
+        UniDockGpuEngine(cfg).build_command(
+            receptor_pdbqt=tmp_path / "rec",
+            ligands=[LigandInputItem(0, "lig", tmp_path / "lig", 3, 1)],
+            pocket=box,
+            out_dir=tmp_path,
+            options=EngineRunOptions("vina", 1, 3.0, 42),
+        )
+
+
+@pytest.mark.asyncio
+async def test_fpocket_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = Settings(work_root=tmp_path, max_box_size_angstrom=12)
+    path = tmp_path / "clean.pdb"
+    path.write_bytes(_minimal_pdb_bytes())
+
+    async def detect(
+        cmd: list[str], *, cwd: Path, timeout_seconds: float
+    ) -> base.SubprocessResult:
+        out = cwd / "rec_out"
+        (out / "pockets").mkdir(parents=True)
+        (out / "rec_info.txt").write_bytes(b"Pocket 1 :\nScore : 1.0\n")
+        (out / "pockets" / "pocket1_atm.pdb").write_bytes(path.read_bytes())
+        return base.SubprocessResult(0, "", "", 1.0)
+
+    monkeypatch.setattr(pockets.shutil, "which", lambda _: "fpocket")
+    monkeypatch.setattr(pockets, "run_subprocess_with_cleanup", detect)
+    box = await pockets._detect_pocket_fpocket(
+        Mock(clean_pdb_path=path), cfg, padding=5, timeout_seconds=2
+    )
+    assert box and box.size == (12.0,) * 3
+
+
+def test_lf_cache_writes(tmp_path: Path) -> None:
+    for writer in (ligand_prep._atomic_write_text, receptor_prep._atomic_write_text):
+        path = tmp_path / "cache"
+        data = "ATOM\nEND\n"
+        writer(path, data)
+        assert (
+            hashlib.sha256(path.read_bytes()).digest()
+            == hashlib.sha256(data.encode()).digest()
+        )
+
+
+def test_canonical_ligand_and_singleflight(tmp_path: Path) -> None:
+    first = prepare_ligand_sync("CCCO")
+    assert first.pdbqt_text == prepare_ligand_sync("OCCC").pdbqt_text
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(
+                lambda s: prepare_ligand_sync(s, cache_dir=tmp_path),
+                ["CCCO", "OCCC"] * 2,
+            )
+        )
+    assert sum(not r.cache_hit for r in results) == 1
+    assert all(r.pdbqt_text == first.pdbqt_text for r in results)
+
+
+@pytest.mark.asyncio
+async def test_smiles_item_length(tmp_settings: Settings) -> None:
+    BatchDockingRequest(pdb_id="1IEP", smiles_list=["", "C" * 4096])
+    transport = httpx.ASGITransport(app=create_app(tmp_settings))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for endpoint in ("/docking/batch", "/docking/jobs"):
+            resp = await client.post(
+                endpoint, json={"pdb_id": "1IEP", "smiles_list": ["C", "C" * 4097]}
+            )
+            assert resp.status_code == 422
+
+
+_POSE = "MODEL 1\nREMARK VINA RESULT: -8 0 0\nATOM      1  C1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 C \nENDMDL\n"
+
+
+@pytest.mark.parametrize("suffix", ["2.3e+", "0\nREMARK VINA RESULT: -7 0 0"])
+def test_strict_result_line(suffix: str) -> None:
+    with pytest.raises(EngineRuntimeError, match="Malformed|Duplicate"):
+        parse_docked_pdbqt(_POSE.replace("-8 0 0", "-8 0 " + suffix))
+
+
+def test_partial_rmsd_rejected() -> None:
+    with pytest.raises(ValueError, match="Incomplete heavy-atom"):
+        _heavy_atom_rmsd_vs_crystal(_POSE, Chem.MolFromSmiles("CC"))
+
+
+def test_dropped_cofactor_removed_before_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clean = Mock()
+    protein = _minimal_pdb_bytes().decode()
+    cof = "HETATM    5  FE  HEM A 500       1.000   2.000   3.000\n"
+    clean.make_pdb_string.return_value = (
+        cof + cof.replace("HETATM", "ATOM  ") + cof.replace("A 500", "B 500") + protein
+    )
+    monkeypatch.setattr(receptor_prep.gemmi, "read_structure", Mock())
+    monkeypatch.setattr(
+        receptor_prep,
+        "_extract_structure_inventory",
+        Mock(
+            return_value=(
+                clean,
+                [],
+                {},
+                [],
+                {"kept_cofactors": ["A:HEM:500", "B:HEM:500"]},
+                [],
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        receptor_prep,
+        "_convert_receptor_with_meeko",
+        Mock(return_value=cof.replace("A 500", "B 500") + protein),
+    )
+    raw = RawStructure("1IEP", tmp_path / "raw.pdb", "pdb", "hash", False)
+    rec = receptor_prep._prepare_receptor_sync(
+        raw, ReceptorPrepOptions(run_pdbfixer=False), tmp_path, "key"
+    )
+    data = rec.clean_pdb_path.read_bytes()
+    assert b"HEM A" not in data and b"HEM B" in data
+    assert rec.prep_report["dropped_cofactors"] == ["A:HEM:500"]
+    assert (
+        json.loads((tmp_path / "meta.json").read_bytes())["clean_pdb_sha256"]
+        == hashlib.sha256(data).hexdigest()
+    )
+
+
+@pytest.mark.asyncio
+async def test_visualization_deadline(
+    tmp_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orch = DockingOrchestrator(tmp_settings)
+    path = tmp_path / "rec.pdb"
+    path.write_bytes(_minimal_pdb_bytes())
+    rec = PreparedReceptor("1IEP", "key", path, path, [], {}, [], {}, False)
+    monkeypatch.setattr(orch.provider, "fetch_structure", AsyncMock())
+    monkeypatch.setattr(orch.receptor_cache, "prepare", AsyncMock(return_value=rec))
+    monkeypatch.setattr(
+        orch,
+        "_prepare_single_ligand_async",
+        AsyncMock(
+            return_value=ligand_prep.PreparedLigand("C", "C", "text", 1, 0, False)
+        ),
+    )
+    item = base.EngineLigandResult(0, "lig", parse_docked_pdbqt(_POSE))
+    batch = base.EngineBatchResult("vina", "1", None, None, {0: item})
+    monkeypatch.setattr(
+        orch.router,
+        "execute",
+        AsyncMock(return_value=RoutedDockingResult(batch, None, 0.0)),
+    )
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr(service, "time", clock)
+    loop_thread = threading.get_ident()
+
+    def render(pdb: str, pose: str) -> str:
+        assert threading.get_ident() != loop_thread
+        clock.monotonic.return_value = 11.0
+        return "html"
+
+    monkeypatch.setattr(service, "build_docking_visualization_b64", render)
+    req = BatchDockingRequest(
+        pdb_id="1IEP",
+        smiles_list=["C"],
+        include_visualization=True,
+        pocket=PocketSpec(mode="explicit_box", center=(0.0,) * 3, size=(20.0,) * 3),
+    )
+    try:
+        with pytest.raises(EngineTimeoutError):
+            await orch.dock_batch(req, timeout_seconds=10.0)
+    finally:
+        await orch.aclose()
+
+
+@pytest.mark.asyncio
+async def test_probe_with_fine_spacing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.engines import unidock_gpu
+
+    cfg = Settings(default_spacing=0.0501, run_gpu_self_test=True)
+    engine = UniDockGpuEngine(cfg)
+    monkeypatch.setattr(unidock_gpu.shutil, "which", lambda _: "unidock")
+    monkeypatch.setattr(engine, "_detect_gpu_name", AsyncMock(return_value="device"))
+    monkeypatch.setattr(
+        unidock_gpu,
+        "run_subprocess_with_cleanup",
+        AsyncMock(return_value=base.SubprocessResult(0, "1.2.0", "", 0.0)),
+    )
+    item = base.EngineLigandResult(0, "lig", parse_docked_pdbqt(_POSE))
+    dock = AsyncMock(
+        return_value=base.EngineBatchResult("unidock", "1", None, None, {0: item})
+    )
+    monkeypatch.setattr(engine, "dock_batch", dock)
+    assert (await engine.probe())[0]
+    box = dock.await_args.kwargs["pocket"]
+    assert (
+        box.grid_points
+        == pockets.compute_grid_points(box.size, cfg.default_spacing)
+        <= cfg.gpu_max_grid_points
+    )

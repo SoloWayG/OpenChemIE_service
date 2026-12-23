@@ -15,7 +15,7 @@ from ..errors import (
 )
 from ..schemas import BackendChoice, PocketInfo
 from .base import EngineBatchResult, EngineRunOptions, LigandInputItem
-from .unidock_gpu import UniDockGpuEngine
+from .unidock_gpu import UniDockGpuEngine, gpu_incompatibility
 from .vina_cpu import VinaCpuEngine
 
 logger = logging.getLogger(__name__)
@@ -86,18 +86,7 @@ class EngineRouter:
         pocket: PocketInfo,
         ligands: list[LigandInputItem],
     ) -> str | None:
-        """Return incompatibility reason if workload exceeds Uni-Dock 1.2.0 GPU hard limits."""
-        if pocket.grid_points > self._settings.gpu_max_grid_points:
-            return (
-                f"box_exceeds_gpu_grid_limit: {pocket.grid_points} grid points > "
-                f"Uni-Dock 1.2.0 max {self._settings.gpu_max_grid_points} (81^3)"
-            )
-        for lig in ligands:
-            if lig.atom_count > self._settings.gpu_max_ligand_atoms:
-                return f"ligand_exceeds_gpu_atom_limit: {lig.atom_count} > {self._settings.gpu_max_ligand_atoms}"
-            if lig.torsion_count > self._settings.gpu_max_ligand_torsions:
-                return f"ligand_exceeds_gpu_torsion_limit: {lig.torsion_count} > {self._settings.gpu_max_ligand_torsions}"
-        return None
+        return gpu_incompatibility(self._settings, pocket, ligands)
 
     async def execute(
         self,

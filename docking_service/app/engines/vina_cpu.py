@@ -100,7 +100,7 @@ class VinaCpuEngine(DockingEngine):
         cmd = [
             self._settings.vina_bin,
             "--receptor",
-            str(receptor_pdbqt),
+            str(receptor_pdbqt.resolve()),
             "--scoring",
             options.scoring,
             "--center_x",
@@ -135,14 +135,21 @@ class VinaCpuEngine(DockingEngine):
         if len(ligands) == 1:
             lig = ligands[0]
             out_file = out_dir / f"{lig.stem}_out.pdbqt"
-            cmd.extend(["--ligand", str(lig.pdbqt_path), "--out", str(out_file)])
+            cmd.extend(
+                [
+                    "--ligand",
+                    str(lig.pdbqt_path.resolve()),
+                    "--out",
+                    str(out_file.resolve()),
+                ]
+            )
             expected_outputs[lig.index] = out_file
         else:
             cmd.append("--batch")
             for lig in ligands:
-                cmd.append(str(lig.pdbqt_path))
+                cmd.append(str(lig.pdbqt_path.resolve()))
                 expected_outputs[lig.index] = out_dir / f"{lig.stem}_out.pdbqt"
-            cmd.extend(["--dir", str(out_dir)])
+            cmd.extend(["--dir", str(out_dir.resolve())])
 
         return cmd, exhaustiveness, expected_outputs
 

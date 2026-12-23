@@ -160,6 +160,13 @@ class BatchDockingRequest(DockingParams):
     include_visualization: bool = Field(default=False)
     idempotency_key: str | None = Field(default=None, max_length=128)
 
+    @field_validator("smiles_list")
+    @classmethod
+    def _check_lengths(cls, values: list[str]) -> list[str]:
+        if any(len(s) > 4096 for s in values):
+            raise ValueError("Each SMILES must be at most 4096 characters")
+        return values
+
     @field_validator("pdb_id")
     @classmethod
     def _check_pdb(cls, value: str) -> str:
