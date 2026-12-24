@@ -7,6 +7,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import gemmi
@@ -74,7 +75,7 @@ async def test_cancel_job_before_start_releases_slot_and_marks_cancelled(
     cfg = Settings(
         cache_dir=tmp_path / "c",
         work_root=tmp_path / "w",
-        max_queue_size=1,
+        max_async_queue_size=1,
         run_gpu_self_test=False,
     )
     orch = DockingOrchestrator(cfg)
@@ -515,7 +516,7 @@ async def test_cancel_during_timeout_reap(
 
     proc.wait = wait
 
-    async def timeout(_: BatchDockingRequest) -> BatchDockingData:
+    async def timeout(_: BatchDockingRequest, **kwargs: object) -> BatchDockingData:
         await base._terminate_and_reap(proc)
         raise EngineTimeoutError("timeout")
 
@@ -1055,7 +1056,8 @@ async def test_job_retention_and_keys(tmp_settings: Settings) -> None:
         manager.get_job(first.job_id)
     assert manager.get_job(second.job_id).status == "cancelled"
     active = manager.submit_batch_job(request("x"))
-    second.finished_at = 0
+    assert not (tmp_settings.cache_dir / "jobs" / f"{first.job_id}.json").exists()
+    second.finished_at = second.last_accessed_at = 0
     manager.prune_expired()
     assert manager.get_job(active.job_id).status == "queued"
     assert not manager._idempotency_index.get("y")
@@ -1066,7 +1068,7 @@ async def test_job_retention_and_keys(tmp_settings: Settings) -> None:
 async def test_caller_cancellation(tmp_settings: Settings) -> None:
     started, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def work(_: BatchDockingRequest) -> None:
+    async def work(_: BatchDockingRequest, **kwargs: object) -> None:
         started.set()
         try:
             await asyncio.Future()
@@ -1268,9 +1270,9 @@ def test_peptide_inventory(length, names, explicit, extract):
         assert not ligs and not report.get("extracted_peptide_ligands")
 
 
-async def test_split_timeout_keeps_completed_files_and_service_error(
-    tmp_settings, tmp_path, monkeypatch
-):
+async def test_split_timeout_keeps_completed_poses_and_service_error(
+    tmp_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import sys
 
     orch = DockingOrchestrator(tmp_settings)
@@ -1301,18 +1303,24 @@ async def test_split_timeout_keeps_completed_files_and_service_error(
     children = []
     spawn = asyncio.create_subprocess_exec
 
-    async def record_child(*args, **kwargs):
+    async def record_child(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
         proc = await spawn(*args, **kwargs)
         children.append(proc)
         return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", record_child)
 
-    async def stall(cmd, *, cwd, timeout_seconds):
-        assert "--batch" in cmd and 0 < timeout_seconds < 3
+    async def stall(
+        cmd: list[str], *, cwd: Path, timeout_seconds: float
+    ) -> base.SubprocessResult:
+        assert "--ligand" in cmd and 0 < timeout_seconds < 3
+        target = Path(cmd[cmd.index("--out") + 1])
+        if target.name == "lig_000001_out.pdbqt":
+            target.write_text(_POSE)
+            return base.SubprocessResult(0, "", "", 1.0)
+        assert target.name == "lig_000002_out.pdbqt"
         script = (
             "from pathlib import Path; import time; "
-            f"Path('lig_000001_out.pdbqt').write_text({_POSE!r}); "
             "Path('lig_000002_out.pdbqt').write_text('MODEL 1'); time.sleep(20)"
         )
         return await base.run_subprocess_with_cleanup(
@@ -1336,3 +1344,120 @@ async def test_split_timeout_keeps_completed_files_and_service_error(
     assert result.results[2].error_code == "engine_timeout"
     assert result.metadata.engine_used == "unidock+vina"
     assert any("engine_timeout" in w for w in result.metadata.warnings)
+
+
+@pytest.mark.parametrize(
+    "scenario", ["queue", "queue_cap", "sync", "viz", "no_viz", "progress"]
+)
+async def test_batch_deadlines_and_progress(
+    tmp_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    tmp_settings.prep_workers = 2
+    tmp_settings.gpu_wave_size = 1
+    tmp_settings.gpu_concurrency = 1
+    tmp_settings.async_queue_wait_timeout_seconds = (
+        0.1 if scenario == "queue_cap" else 1.0
+    )
+    orch = DockingOrchestrator(tmp_settings)
+    rec_path = tmp_path / "clean.pdb"
+    rec_path.write_text("PDB")
+    rec = PreparedReceptor("1IEP", "key", rec_path, rec_path, [], {}, [], {}, False)
+    monkeypatch.setattr(orch.provider, "fetch_structure", AsyncMock())
+    monkeypatch.setattr(orch.receptor_cache, "prepare", AsyncMock(return_value=rec))
+    orch.router.capabilities = RouterCapabilities(
+        True, "1", "GPU", None, True, "2", None
+    )
+    active = peak = 0
+
+    async def prep(smi: str, *, seed: int, ph: float) -> ligand_prep.PreparedLigand:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        if smi == "bad":
+            raise LigandPrepError("bad")
+        return ligand_prep.PreparedLigand(smi, smi, "text", 1, 0, False)
+
+    monkeypatch.setattr(orch, "_prepare_single_ligand_async", prep)
+
+    def pose(i: int, engine: str = "unidock") -> base.EngineBatchResult:
+        return base.EngineBatchResult(
+            engine,
+            "1",
+            None,
+            None,
+            {i: base.EngineLigandResult(i, str(i), parse_docked_pdbqt(_POSE))},
+        )
+
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = time.monotonic()
+
+    async def gpu(
+        *, ligands: list[LigandInputItem], **kwargs: Any
+    ) -> base.EngineBatchResult:
+        idx = ligands[0].index
+        if scenario == "progress" and idx == 1:
+            raise EngineRuntimeError("CUDA")
+        if scenario == "no_viz":
+            clock.monotonic.return_value += 11.0
+        return pose(idx)
+
+    if scenario == "no_viz":
+        monkeypatch.setattr(service, "time", clock)
+    monkeypatch.setattr(orch.router.gpu_engine, "dock_batch", gpu)
+    monkeypatch.setattr(
+        orch.router.cpu_engine, "dock_batch", AsyncMock(return_value=pose(1, "vina"))
+    )
+
+    def render(*args: str) -> str:
+        time.sleep(0.35)
+        return "html"
+
+    monkeypatch.setattr(service, "build_docking_visualization_b64", render)
+    updates: list[dict[str, Any]] = []
+    waiting = scenario in ("queue", "queue_cap", "sync")
+    if waiting:
+        await orch.router._gpu_sem.acquire()
+        asyncio.get_running_loop().call_later(0.35, orch.router._gpu_sem.release)
+    req = BatchDockingRequest(
+        pdb_id="1IEP",
+        smiles_list=["C", "CC", "bad", "CCC"]
+        if scenario == "progress"
+        else ["C", "CC"],
+        include_visualization=scenario == "viz",
+        pocket=PocketSpec(mode="explicit_box", center=(0.0,) * 3, size=(20.0,) * 3),
+    )
+    try:
+        call = orch.dock_batch(
+            req,
+            timeout_seconds=0.22 if waiting or scenario == "viz" else 10.0,
+            is_async_job=scenario not in ("sync", "no_viz"),
+            progress_callback=updates.append,
+        )
+        if scenario in ("sync", "queue_cap"):
+            with pytest.raises(EngineTimeoutError):
+                await call
+            return
+        result = await call
+        assert peak == 2
+        if scenario == "queue":
+            assert result.metadata.timings_ms.queue_wait > 220
+        if scenario == "viz":
+            assert any("skipped" in w for w in result.metadata.warnings)
+            assert all(row.visualization is None for row in result.results)
+        if scenario == "progress":
+            assert result.metadata.engine_used == "unidock+vina"
+            assert result.failed == 1 and result.succeeded == 3
+        else:
+            assert result.succeeded == 2
+        completed = [u["completed"] for u in updates]
+        assert completed == sorted(completed)
+        assert set(completed) == set(range(result.total + 1))
+        assert all(u["completed"] == u["succeeded"] + u["failed"] for u in updates)
+        assert updates[-1]["succeeded"] == result.succeeded
+    finally:
+        await orch.aclose()

@@ -20,6 +20,7 @@ from .schemas import (
     BatchDockingRequest,
     DockingBody,
     DockingRequest,
+    HealthResponse,
     JobStatusResponse,
     JobSubmissionResponse,
     ReceptorSearchRequest,
@@ -140,7 +141,7 @@ def create_app(
 
     async def prune_jobs() -> None:
         while True:
-            job_manager.prune_expired()
+            await job_manager.prune_expired_disk()
             await asyncio.sleep(min(60.0, max(1.0, cfg.job_ttl_seconds / 2)))
 
     @asynccontextmanager
@@ -206,7 +207,7 @@ def create_app(
     async def root() -> dict[str, Any]:
         return {"service": "docking_service", "version": __version__}
 
-    @app.get("/health")
+    @app.get("/health", response_model=HealthResponse)
     async def health() -> JSONResponse:
         caps = orch.router.capabilities
         engines: list[str] = []
@@ -228,6 +229,9 @@ def create_app(
             "active_jobs": job_manager.active_jobs,
             "queued_jobs": job_manager.queued_jobs,
             "in_flight": job_manager.in_flight,
+            "sync_in_flight": job_manager.sync_in_flight,
+            "async_in_flight": job_manager.async_in_flight,
+            "max_async_queue_size": cfg.max_async_queue_size,
             "max_queue_size": cfg.max_queue_size,
         }
         return JSONResponse(status_code=200 if engines else 503, content=payload)
@@ -296,6 +300,11 @@ def create_app(
                 "gpu_max_ligand_atoms": cfg.gpu_max_ligand_atoms,
                 "gpu_max_ligand_torsions": cfg.gpu_max_ligand_torsions,
                 "job_timeout_seconds": cfg.job_timeout_seconds,
+                "max_async_queue_size": cfg.max_async_queue_size,
+                "per_ligand_cpu_timeout_seconds": cfg.per_ligand_cpu_timeout_seconds,
+                "gpu_wave_size": cfg.gpu_wave_size,
+                "max_async_job_timeout_seconds": cfg.max_async_job_timeout_seconds,
+                "async_queue_wait_timeout_seconds": cfg.async_queue_wait_timeout_seconds,
             },
         }
 

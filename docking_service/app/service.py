@@ -5,8 +5,10 @@ import logging
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from .config import Settings
 from .engines.base import EngineRunOptions, LigandInputItem
@@ -151,6 +153,8 @@ class DockingOrchestrator:
         *,
         timeout_seconds: float | None = None,
         strict_single: bool = False,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+        is_async_job: bool = False,
     ) -> BatchDockingData:
         effective_seed = (
             request.seed if request.seed is not None else self.settings.default_seed
@@ -160,6 +164,49 @@ class DockingOrchestrator:
         loop = asyncio.get_running_loop()
         deadline_loop = loop.time() + budget
         deadline = time.monotonic() + budget
+
+        finalized: dict[int, bool] = {}
+        total_waited = 0.0
+        successful_count = 0
+
+        def emit(stage: str) -> None:
+            if progress_callback:
+                progress_callback(
+                    {
+                        "stage": stage,
+                        "total": len(request.smiles_list),
+                        "completed": len(finalized),
+                        "succeeded": successful_count,
+                        "failed": len(finalized) - successful_count,
+                    }
+                )
+
+        def finalize(index: int, success: bool) -> None:
+            nonlocal successful_count
+            if index not in finalized:
+                finalized[index] = success
+                successful_count += int(success)
+                emit("docking")
+
+        def on_queue_start() -> None:
+            # Temporarily allow the unused queue allowance even if compute time is short.
+            cm.reschedule(
+                deadline_loop
+                + self.settings.async_queue_wait_timeout_seconds
+                - total_waited
+            )
+
+        def on_queue_wait(waited_s: float) -> None:
+            nonlocal deadline, deadline_loop, total_waited
+            waited_s = min(
+                max(0.0, waited_s),
+                self.settings.async_queue_wait_timeout_seconds - total_waited,
+            )
+            total_waited += waited_s
+            deadline += waited_s
+            deadline_loop += waited_s
+            if not cm.expired():
+                cm.reschedule(deadline_loop)
 
         def check_deadline() -> None:
             if time.monotonic() > deadline:
@@ -173,7 +220,8 @@ class DockingOrchestrator:
         warnings: list[str] = []
 
         try:
-            async with asyncio.timeout_at(deadline_loop):
+            async with asyncio.timeout_at(deadline_loop) as cm:
+                emit("receptor")
                 # 1. Fetch raw structure (validated & cached)
                 t0 = time.perf_counter_ns()
                 raw = await self.provider.fetch_structure(request.pdb_id)
@@ -223,11 +271,22 @@ class DockingOrchestrator:
 
                 # 4. Prepare all ligands concurrently in threadpool (with per-ligand error isolation)
                 t0 = time.perf_counter_ns()
+                emit("ligand_prep")
+                slots = asyncio.Semaphore(self.settings.prep_workers)
+
+                async def prepare(idx: int, smi: str) -> PreparedLigand:
+                    async with slots:
+                        try:
+                            return await self._prepare_single_ligand_async(
+                                smi, seed=effective_seed, ph=request.ph
+                            )
+                        except Exception:
+                            finalized[idx] = False
+                            emit("ligand_prep")
+                            raise
+
                 prep_tasks = [
-                    self._prepare_single_ligand_async(
-                        smi, seed=effective_seed, ph=request.ph
-                    )
-                    for smi in request.smiles_list
+                    prepare(i, smi) for i, smi in enumerate(request.smiles_list)
                 ]
                 prep_results = await asyncio.gather(*prep_tasks, return_exceptions=True)
                 timings.ligand_prep = round(
@@ -314,6 +373,7 @@ class DockingOrchestrator:
                         )
 
                         t_eng = time.perf_counter_ns()
+                        emit("docking")
                         routed = await self.router.execute(
                             backend=effective_backend,
                             receptor_pdbqt=receptor.receptor_pdbqt_path,
@@ -322,6 +382,9 @@ class DockingOrchestrator:
                             work_dir=work_dir,
                             options=run_opts,
                             deadline_monotonic=deadline,
+                            on_queue_start=on_queue_start if is_async_job else None,
+                            on_queue_wait=on_queue_wait if is_async_job else None,
+                            on_finalized=finalize,
                         )
                         timings.engine_run = round(
                             (time.perf_counter_ns() - t_eng) / 1_000_000.0, 2
@@ -338,15 +401,16 @@ class DockingOrchestrator:
 
                         # Optional visualization generation (read clean receptor PDB once)
                         t_viz = time.perf_counter_ns()
-                        rec_pdb_text = (
-                            await asyncio.to_thread(
-                                receptor.clean_pdb_path.read_text,
-                                encoding="utf-8",
-                                errors="replace",
-                            )
-                            if request.include_visualization
-                            else ""
-                        )
+                        rec_pdb_text: str | None = None
+                        render = request.include_visualization
+                        for idx, _ in valid_prepared:
+                            item = batch_res.outcomes.get(idx)
+                            finalize(idx, item is not None and item.parsed is not None)
+                        if render:
+                            emit("visualization")
+                            if is_async_job:
+                                # Bound each optional render separately so timeout cannot discard poses.
+                                cm.reschedule(None)
 
                         for idx, prep in valid_prepared:
                             eng_item = batch_res.outcomes.get(idx)
@@ -367,17 +431,29 @@ class DockingOrchestrator:
                                 continue
 
                             parsed = eng_item.parsed
-                            if request.include_visualization:
-                                check_deadline()
-                            viz_b64 = (
-                                await asyncio.to_thread(
-                                    build_docking_visualization_b64,
-                                    rec_pdb_text,
-                                    parsed.raw_pdbqt,
-                                )
-                                if request.include_visualization
-                                else None
-                            )
+                            viz_b64 = None
+                            if render:
+                                try:
+                                    check_deadline()
+                                    async with asyncio.timeout_at(deadline_loop):
+                                        if rec_pdb_text is None:
+                                            rec_pdb_text = await asyncio.to_thread(
+                                                receptor.clean_pdb_path.read_text,
+                                                encoding="utf-8",
+                                                errors="replace",
+                                            )
+                                        viz_b64 = await asyncio.to_thread(
+                                            build_docking_visualization_b64,
+                                            rec_pdb_text,
+                                            parsed.raw_pdbqt,
+                                        )
+                                except (TimeoutError, EngineTimeoutError):
+                                    if not is_async_job:
+                                        raise
+                                    render = False
+                                    warnings.append(
+                                        "Visualization deadline reached; remaining renders skipped"
+                                    )
                             outcomes[idx] = BatchLigandOutcome(
                                 index=idx,
                                 smiles=prep.smiles,
@@ -432,5 +508,6 @@ class DockingOrchestrator:
             results=final_outcomes,
             metadata=metadata,
         )
-        check_deadline()
+        if not succeeded or (request.include_visualization and not is_async_job):
+            check_deadline()
         return result

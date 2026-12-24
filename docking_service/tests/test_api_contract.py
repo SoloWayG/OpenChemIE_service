@@ -166,13 +166,14 @@ async def test_async_job_cancellation_and_queue_limit(tmp_path: Path) -> None:
     cfg = Settings(
         cache_dir=tmp_path / "c",
         work_root=tmp_path / "w",
+        max_async_queue_size=1,
         max_queue_size=1,
         run_gpu_self_test=False,
     )
     orch = DockingOrchestrator(cfg)
     started = asyncio.Event()
 
-    async def _slow_batch(_req, **_kwargs):
+    async def _slow_batch(_req: object, **_kwargs: object) -> BatchDockingData:
         started.set()
         await asyncio.sleep(30)
         return _mock_batch_data(["CCO"])
@@ -185,9 +186,35 @@ async def test_async_job_cancellation_and_queue_limit(tmp_path: Path) -> None:
             "/docking/jobs", json={"pdb_id": "1IEP", "smiles_list": ["CCO"]}
         )
         assert r1.status_code == 202
-        await started.wait()
+        await asyncio.wait_for(started.wait(), 2)
+        manager = app.state.job_manager
+        manager.acquire_sync_slot()
+        health = (await client.get("/health")).json()
+        assert health["in_flight"] == 2
+        assert (
+            health["sync_in_flight"]
+            == health["async_in_flight"]
+            == health["max_async_queue_size"]
+            == 1
+        )
+        limits = (await client.get("/capabilities")).json()["limits"]
+        for key in (
+            "max_async_batch_size",
+            "max_async_queue_size",
+            "per_ligand_cpu_timeout_seconds",
+            "gpu_wave_size",
+            "max_async_job_timeout_seconds",
+            "async_queue_wait_timeout_seconds",
+        ):
+            assert limits[key] == getattr(cfg, key)
+        assert (
+            await client.post(
+                "/docking/batch", json={"pdb_id": "1IEP", "smiles_list": ["CC"]}
+            )
+        ).status_code == 429
+        manager.release_sync_slot()
 
-        # Second job hits max_queue_size=1 -> 429
+        # Second job hits max_async_queue_size=1 -> 429
         r2 = await client.post(
             "/docking/jobs", json={"pdb_id": "1IEP", "smiles_list": ["CCC"]}
         )
@@ -198,3 +225,201 @@ async def test_async_job_cancellation_and_queue_limit(tmp_path: Path) -> None:
         rc = await client.delete(f"/docking/jobs/{job_id}")
         assert rc.status_code == 200
         assert rc.json()["status"] == "cancelled"
+
+
+@pytest.mark.parametrize(("count", "budget"), [(2, 240.0), (1024, 7200.0)])
+async def test_job_budget_persistence_and_restart(
+    tmp_settings: Settings, count: int, budget: float
+) -> None:
+    import json
+    from unittest.mock import Mock
+
+    from app.errors import IdempotencyConflictError, JobNotFoundError
+    from app.jobs import JobManager
+    from app.schemas import BatchDockingRequest
+
+    req = BatchDockingRequest(
+        pdb_id="1IEP", smiles_list=["CC"] * count, idempotency_key="persistent"
+    )
+    data = _mock_batch_data(req.smiles_list)
+    data.results[0].visualization = "base64-secret"
+    work = AsyncMock(return_value=data)
+    orch = Mock(dock_batch=work)
+    manager = JobManager(tmp_settings, orch)
+    rec = manager.submit_batch_job(req)
+    assert rec.total == count and rec.stage == "queued"
+    assert rec.created_at == rec.updated_at == rec.last_accessed_at
+    assert rec.task
+    await rec.task
+    assert work.await_args.kwargs["timeout_seconds"] == budget
+    assert work.await_args.kwargs["is_async_job"] is True
+    assert callable(work.await_args.kwargs["progress_callback"])
+    path = tmp_settings.cache_dir / "jobs" / f"{rec.job_id}.json"
+    raw = path.read_text("utf8")
+    assert "base64-secret" not in raw
+    assert set(json.loads(raw)) == {
+        "job_id",
+        "payload_hash",
+        "idempotency_key",
+        "finished_at",
+        "last_accessed_at",
+        "response",
+    }
+    assert data.results[0].visualization == "base64-secret"
+    restored = JobManager(tmp_settings, orch)
+    assert restored._jobs[rec.job_id].result is None
+    assert restored.submit_batch_job(req).job_id == rec.job_id
+    with pytest.raises(IdempotencyConflictError):
+        restored.submit_batch_job(req.model_copy(update={"smiles_list": ["C"]}))
+    status = restored.get_job(rec.job_id)
+    assert status.result and status.result.results[0].visualization is None
+    assert status.completed == status.succeeded == count and status.failed == 0
+    assert status.stage == status.status == "succeeded"
+    assert await JobManager(tmp_settings, orch).cancel_job(rec.job_id) == status
+    work.assert_awaited_once()
+    path.write_text("{bad")
+    with pytest.raises(JobNotFoundError):
+        JobManager(tmp_settings, orch).get_job(rec.job_id)
+
+
+async def test_invalid_ids_rejected_before_io(
+    tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from app.errors import JobNotFoundError
+    from app.jobs import JobManager
+
+    manager = JobManager(tmp_settings, Mock())
+    monkeypatch.setattr(manager, "prune_expired", Mock(side_effect=AssertionError))
+    for key in ("../outside", "a" * 32 + "\n", "F" * 32, "0" * 31, "x" * 32):
+        with pytest.raises(JobNotFoundError):
+            manager.get_job(key)
+        with pytest.raises(JobNotFoundError):
+            await manager.cancel_job(key)
+
+
+async def test_access_ttl_and_disk_sweep(
+    tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from app import jobs
+    from app.errors import JobNotFoundError
+    from app.schemas import BatchDockingRequest
+
+    clock = Mock()
+    monkeypatch.setattr(jobs, "time", clock)
+    clock.time.return_value = 1000.0
+    tmp_settings.job_ttl_seconds = 60
+    manager = jobs.JobManager(tmp_settings, Mock())
+    orphan_sweeper = jobs.JobManager(tmp_settings, Mock())
+    req = BatchDockingRequest(pdb_id="1IEP", smiles_list=["C"])
+    rec = manager.submit_batch_job(req)
+    await manager.cancel_job(rec.job_id)
+    path = tmp_settings.cache_dir / "jobs" / f"{rec.job_id}.json"
+    assert path.is_file()
+    clock.time.return_value = 1055.0
+    assert manager.get_job(rec.job_id).status == "cancelled"
+    clock.time.return_value = 1090.0
+    restarted = jobs.JobManager(tmp_settings, Mock())
+    assert restarted.get_job(rec.job_id).status == "cancelled"
+    clock.time.return_value = 1121.0
+    await orphan_sweeper.prune_expired_disk()
+    assert not path.exists()
+    with pytest.raises(JobNotFoundError):
+        restarted.get_job(rec.job_id)
+
+
+async def test_over_limit_response_kept_in_memory(
+    tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from app import jobs
+    from app.schemas import BatchDockingRequest
+
+    assert jobs.MAX_JOB_BYTES == 32 * 1024 * 1024
+    monkeypatch.setattr(jobs, "MAX_JOB_BYTES", 128)
+    manager = jobs.JobManager(
+        tmp_settings, Mock(dock_batch=AsyncMock(return_value=_mock_batch_data(["C"])))
+    )
+    rec = manager.submit_batch_job(
+        BatchDockingRequest(pdb_id="1IEP", smiles_list=["C"])
+    )
+    assert rec.task
+    await rec.task
+    assert manager.get_job(rec.job_id).succeeded == 1
+    assert not (tmp_settings.cache_dir / "jobs" / f"{rec.job_id}.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "maximum"),
+    [
+        ("max_async_batch_size", 4096),
+        ("gpu_wave_size", 256),
+        ("max_async_queue_size", 256),
+    ],
+)
+def test_scaling_limits(field: str, maximum: int) -> None:
+    from pydantic import ValidationError
+
+    defaults = Settings()
+    assert defaults.max_async_batch_size == 1024
+    assert defaults.job_timeout_seconds == 180
+    assert defaults.async_queue_wait_timeout_seconds == 1800
+    assert defaults.gpu_wave_size == 64
+    assert defaults.max_async_queue_size == 32
+    assert getattr(Settings(**{field: maximum}), field) == maximum
+    for invalid in (0, maximum + 1):
+        with pytest.raises(ValidationError):
+            Settings(**{field: invalid})
+
+
+async def test_live_progress_while_sync_full(tmp_settings: Settings) -> None:
+    from collections.abc import Callable
+    from typing import Any
+    from unittest.mock import Mock
+
+    from app.jobs import JobManager
+    from app.schemas import BatchDockingRequest
+
+    tmp_settings.max_queue_size = tmp_settings.max_async_queue_size = 1
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def work(
+        req: BatchDockingRequest,
+        *,
+        progress_callback: Callable[[dict[str, Any]], None],
+        **kwargs: object,
+    ) -> BatchDockingData:
+        progress_callback(
+            dict(stage="docking", total=2, completed=1, succeeded=1, failed=0)
+        )
+        started.set()
+        await release.wait()
+        return _mock_batch_data(req.smiles_list)
+
+    manager = JobManager(tmp_settings, Mock(dock_batch=work))
+    manager.acquire_sync_slot()
+    rec = manager.submit_batch_job(
+        BatchDockingRequest(pdb_id="1IEP", smiles_list=["CC", "C"])
+    )
+    assert rec.task
+    await asyncio.wait_for(started.wait(), 2)
+    manager.prune_expired()
+    status = manager.get_job(rec.job_id)
+    assert status.status == "running" and status.stage == "docking"
+    assert (
+        status.total == 2
+        and status.completed == status.succeeded == 1
+        and status.failed == 0
+    )
+    assert status.updated_at and status.updated_at >= rec.created_at
+    assert manager.async_in_flight == manager.sync_in_flight == 1
+    release.set()
+    await rec.task
+    assert manager.async_in_flight == 0 and manager.sync_in_flight == 1
+    manager.release_sync_slot()
+    assert manager.in_flight == 0

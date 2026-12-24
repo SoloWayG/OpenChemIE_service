@@ -284,7 +284,32 @@ class JobSubmissionResponse(BaseModel):
     idempotency_key: str | None = None
 
 
+class HealthResponse(BaseModel):
+    status: Literal["ok", "unhealthy"]
+    version: str
+    available_engines: list[str]
+    gpu_available: bool
+    gpu_name: str | None
+    gpu_version: str
+    gpu_error: str | None
+    cpu_available: bool
+    cpu_version: str
+    active_jobs: int
+    queued_jobs: int
+    in_flight: int
+    max_queue_size: int
+    sync_in_flight: int = 0
+    async_in_flight: int = 0
+    max_async_queue_size: int = 32
+
+
 class JobStatusResponse(BaseModel):
+    total: int = 0
+    completed: int = 0
+    succeeded: int = 0
+    failed: int = 0
+    stage: str = "queued"
+    updated_at: float | None = None
     job_id: str
     status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
     created_at: float
