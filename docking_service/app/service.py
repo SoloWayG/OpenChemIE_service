@@ -167,6 +167,7 @@ class DockingOrchestrator:
 
         finalized: dict[int, bool] = {}
         total_waited = 0.0
+        active_reap_grace = 0.0
         successful_count = 0
 
         def emit(stage: str) -> None:
@@ -190,11 +191,13 @@ class DockingOrchestrator:
 
         def on_queue_start() -> None:
             # Temporarily allow the unused queue allowance even if compute time is short.
-            cm.reschedule(
-                deadline_loop
-                + self.settings.async_queue_wait_timeout_seconds
-                - total_waited
-            )
+            if not cm.expired():
+                cm.reschedule(
+                    deadline_loop
+                    + active_reap_grace
+                    + self.settings.async_queue_wait_timeout_seconds
+                    - total_waited
+                )
 
         def on_queue_wait(waited_s: float) -> None:
             nonlocal deadline, deadline_loop, total_waited
@@ -206,7 +209,7 @@ class DockingOrchestrator:
             deadline += waited_s
             deadline_loop += waited_s
             if not cm.expired():
-                cm.reschedule(deadline_loop)
+                cm.reschedule(deadline_loop + active_reap_grace)
 
         def check_deadline() -> None:
             if time.monotonic() > deadline:
@@ -374,18 +377,27 @@ class DockingOrchestrator:
 
                         t_eng = time.perf_counter_ns()
                         emit("docking")
-                        routed = await self.router.execute(
-                            backend=effective_backend,
-                            receptor_pdbqt=receptor.receptor_pdbqt_path,
-                            ligands=engine_inputs,
-                            pocket=pocket,
-                            work_dir=work_dir,
-                            options=run_opts,
-                            deadline_monotonic=deadline,
-                            on_queue_start=on_queue_start if is_async_job else None,
-                            on_queue_wait=on_queue_wait if is_async_job else None,
-                            on_finalized=finalize,
-                        )
+                        if not strict_single:
+                            active_reap_grace = min(6.0, budget * 0.5)
+                            if not cm.expired():
+                                cm.reschedule(deadline_loop + active_reap_grace)
+                        try:
+                            routed = await self.router.execute(
+                                backend=effective_backend,
+                                receptor_pdbqt=receptor.receptor_pdbqt_path,
+                                ligands=engine_inputs,
+                                pocket=pocket,
+                                work_dir=work_dir,
+                                options=run_opts,
+                                deadline_monotonic=deadline,
+                                on_queue_start=on_queue_start if is_async_job else None,
+                                on_queue_wait=on_queue_wait if is_async_job else None,
+                                on_finalized=finalize,
+                            )
+                        finally:
+                            active_reap_grace = 0.0
+                            if not cm.expired():
+                                cm.reschedule(deadline_loop)
                         timings.engine_run = round(
                             (time.perf_counter_ns() - t_eng) / 1_000_000.0, 2
                         )

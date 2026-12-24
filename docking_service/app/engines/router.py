@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -50,6 +51,38 @@ class RoutedDockingResult:
     queue_wait_ms: float
 
 
+async def _cancel_and_drain(tasks: Iterable[asyncio.Task[object]]) -> None:
+    tasks = tuple(tasks)
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    drain = asyncio.gather(*tasks, return_exceptions=True)
+    cancelled = False
+    while not drain.done():
+        try:
+            await asyncio.shield(drain)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _parallel(jobs: Iterable[Coroutine[object, object, None]]) -> None:
+    tasks = [asyncio.create_task(job) for job in jobs]
+    try:
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()
+    except BaseException:
+        await _cancel_and_drain(tasks)
+        raise
+
+
 @dataclass
 class _Execution:
     receptor: Path
@@ -70,15 +103,91 @@ class _Execution:
     failure: EngineRuntimeError | None = None
     successes: int = 0
 
+    queue_limit: float = 0.0
+    initial_budget: float = field(init=False)
+    active_waiters: int = 0
+    active_runners: int = 0
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    queue_exhausted: bool = False
+    stall_start: float | None = None
+    stall_timer: asyncio.Task[None] | None = None
+
+    def __post_init__(self) -> None:
+        if self.multi:
+            self.deadline = min(
+                self.deadline, time.monotonic() + self.options.timeout_seconds
+            )
+        self.initial_budget = max(0.0, self.deadline - time.monotonic())
+
     @property
     def remaining(self) -> float:
-        # Leave cleanup time once there are poses to preserve.
-        reserve = (
-            min(0.5, self.options.timeout_seconds * 0.1) if self.successes else 0.0
-        )
+        reserve = min(1.5, self.initial_budget * 0.25) if self.multi else 0.0
         return self.deadline - time.monotonic() - reserve
 
+    def maybe_enter_stall(self) -> None:
+        if (
+            self.stall_start is not None
+            or not self.active_waiters
+            or self.active_runners
+            or self.stop_event.is_set()
+        ):
+            return
+        if self.remaining <= 0:
+            self.stop_event.set()
+            return
+        self.stall_start = time.monotonic()
+        allowance = max(
+            0.0,
+            self.queue_limit - self.waited
+            if self.on_queue_wait is not None
+            else self.remaining,
+        )
+        if self.on_queue_start:
+            self.on_queue_start()
+        self.stall_timer = asyncio.create_task(
+            self._stall_timer(allowance), name="docking-stall"
+        )
+
+    async def _stall_timer(self, allowance: float) -> None:
+        assert self.stall_start is not None
+        expires = self.stall_start + allowance
+        await asyncio.sleep(allowance)
+        # Event loops can wake one clock tick early, especially on Windows.
+        while (left := expires - time.monotonic()) > 0:
+            await asyncio.sleep(left)
+        self.queue_exhausted = True
+        self.stop_event.set()
+        self.exit_stall()
+
+    def exit_stall(self) -> None:
+        if self.stall_start is None:
+            return
+        delta = time.monotonic() - self.stall_start
+        self.stall_start = None
+        if (
+            self.stall_timer is not None
+            and self.stall_timer is not asyncio.current_task()
+        ):
+            self.stall_timer.cancel()
+        if self.on_queue_wait is None:
+            self.waited += delta
+        else:
+            credited = min(delta, max(0.0, self.queue_limit - self.waited))
+            self.waited += credited
+            self.deadline += credited
+            self.on_queue_wait(credited)
+
+    def stopped(self, gpu: bool) -> EngineTimeoutError:
+        if self.queue_exhausted:
+            return EngineTimeoutError(
+                f"Timed out waiting for {'GPU' if gpu else 'CPU'} docking slot",
+                details={"queue_exhausted": True},
+            )
+        return EngineTimeoutError("Docking deadline exceeded")
+
     def record(self, item: EngineLigandResult) -> None:
+        if item.index in self.outcomes:
+            return
         self.outcomes[item.index] = item
         self.successes += int(item.parsed is not None)
         if self.on_finalized:
@@ -87,12 +196,17 @@ class _Execution:
     def fail(
         self, items: list[LigandInputItem], exc: EngineTimeoutError | EngineRuntimeError
     ) -> None:
+        pending = [item for item in items if item.index not in self.outcomes]
+        if not pending:
+            return
         if isinstance(exc, EngineTimeoutError):
             self.timeout = exc
         else:
             self.failure = exc
-        self.warnings.append(f"{len(items)} ligand(s) failed ({exc.error_code}): {exc}")
-        for item in items:
+        self.warnings.append(
+            f"{len(pending)} ligand(s) failed ({exc.error_code}): {exc}"
+        )
+        for item in pending:
             self.record(
                 EngineLigandResult(
                     item.index, item.stem, error=str(exc), error_code=exc.error_code
@@ -190,12 +304,8 @@ class EngineRouter:
             on_queue_wait,
             on_queue_start,
             on_finalized,
+            queue_limit=self._settings.async_queue_wait_timeout_seconds,
         )
-        # The engine budget may be tighter than the enclosing request.
-        if run.multi:
-            run.deadline = min(
-                deadline_monotonic, time.monotonic() + options.timeout_seconds
-            )
         reason: str | None = None
         gpu: list[LigandInputItem] = []
         cpu: list[LigandInputItem] = []
@@ -246,110 +356,166 @@ class EngineRouter:
             if cpu and gpu:
                 reason = f"split_gpu_cpu: {len(cpu)}/{len(ligands)} ligand(s) exceeded GPU limits ({reason})"
 
-        size = self._settings.gpu_wave_size
-        crashes = 0
-        reported_fallback = False
-        for offset in range(0, len(gpu), size):
-            wave = gpu[offset : offset + size]
-            try:
-                await self._run_wave(run, wave, work_dir / "gpu_out", gpu=True)
-                crashes = 0
-            except EngineTimeoutError as exc:
-                run.fail(gpu[offset:] + cpu, exc)
-                return run.result(reason)
-            except EngineRuntimeError as exc:
-                if (
-                    backend == "gpu"
-                    or not caps.cpu_available
-                    or run.deadline - time.monotonic() < 5.0
-                ):
-                    run.fail(gpu[offset:] + cpu, exc)
-                    return run.result(reason)
-                if not reported_fallback:
-                    reported_fallback = True
-                    reason = (
-                        f"{reason}; " if reason else ""
-                    ) + f"gpu_runtime_error: {exc.message[:200]}"
-                crashes += 1
-                await self._run_cpu_waves(
-                    run,
-                    gpu[offset:] if crashes >= 2 else wave,
-                    work_dir / "cpu_fallback_out",
+        async def _run_gpu_branch() -> None:
+            nonlocal reason
+            size = self._settings.gpu_wave_size
+            crashes = 0
+            reported_fallback = False
+            for offset in range(0, len(gpu), size):
+                wave = gpu[offset : offset + size]
+                try:
+                    await self._run_wave(run, wave, work_dir / "gpu_out", gpu=True)
+                    crashes = 0
+                except EngineTimeoutError as exc:
+                    run.fail(gpu[offset:], exc)
+                    return
+                except EngineRuntimeError as exc:
+                    if (
+                        backend == "gpu"
+                        or not caps.cpu_available
+                        or run.deadline - time.monotonic() < 5.0
+                    ):
+                        run.fail(gpu[offset:], exc)
+                        return
+                    if not reported_fallback:
+                        reported_fallback = True
+                        reason = (
+                            f"{reason}; " if reason else ""
+                        ) + f"gpu_runtime_error: {exc.message[:200]}"
+                    crashes += 1
+                    await self._run_cpu_waves(
+                        run,
+                        gpu[offset:] if crashes >= 2 else wave,
+                        work_dir / "cpu_fallback_out",
+                    )
+                    if crashes >= 2:
+                        break
+
+        try:
+            if gpu and cpu:
+                await _parallel(
+                    (
+                        _run_gpu_branch(),
+                        self._run_cpu_waves(run, cpu, work_dir / "cpu_split_out"),
+                    )
                 )
-                if crashes >= 2:
-                    break
-        if cpu:
-            if gpu:
-                gpu_deadline = run.deadline
-                deadline_monotonic += run.waited if on_queue_wait else 0
-                run.deadline = min(gpu_deadline - 1.5, deadline_monotonic - 1.5)
-            await self._run_cpu_waves(
-                run, cpu, work_dir / ("cpu_split_out" if gpu else "cpu_out")
-            )
-        return run.result(reason)
+            elif gpu:
+                await _run_gpu_branch()
+            elif cpu:
+                await self._run_cpu_waves(run, cpu, work_dir / "cpu_out")
+            return run.result(reason)
+        finally:
+            if run.stall_timer is not None:
+                await _cancel_and_drain([run.stall_timer])
 
     async def _run_cpu_waves(
         self, run: _Execution, ligands: list[LigandInputItem], out_dir: Path
     ) -> None:
-        for i, lig in enumerate(ligands):
-            try:
-                await self._run_wave(run, [lig], out_dir, gpu=False)
-            except (EngineTimeoutError, EngineRuntimeError) as exc:
-                if run.cpu is None:
-                    run.cpu = EngineBatchResult(
-                        "vina", self.capabilities.cpu_version, None, None, {}
+        workers = min(len(ligands), self._settings.cpu_concurrency)
+        queue: asyncio.Queue[LigandInputItem] = asyncio.Queue()
+        for item in ligands:
+            queue.put_nowait(item)
+        stop_exc: EngineTimeoutError | None = None
+
+        async def worker() -> None:
+            nonlocal stop_exc
+            while not queue.empty() and not run.stop_event.is_set():
+                lig = queue.get_nowait()
+                try:
+                    await self._run_wave(run, [lig], out_dir, gpu=False)
+                except EngineRuntimeError as exc:
+                    run.fail(
+                        [lig],
+                        EngineRuntimeError(
+                            str(exc),
+                            error_code="vina_runtime_error",
+                            details=exc.details,
+                        ),
                     )
-                if isinstance(exc, EngineTimeoutError) and (
-                    run.remaining <= 0 or exc.details.get("queue_exhausted")
-                ):
-                    run.fail(ligands[i:], exc)
-                    break
-                if isinstance(exc, EngineRuntimeError):
-                    exc = EngineRuntimeError(
-                        str(exc), error_code="vina_runtime_error", details=exc.details
-                    )
-                run.fail([lig], exc)
+                except EngineTimeoutError as exc:
+                    run.fail([lig], exc)
+                    if run.remaining <= 0 or exc.details.get("queue_exhausted"):
+                        stop_exc = exc
+                        run.stop_event.set()
+                        return
+
+        if workers == 1:
+            await worker()
+        else:
+            await _parallel(worker() for _ in range(workers))
+        if run.cpu is None:
+            run.cpu = EngineBatchResult(
+                "vina", self.capabilities.cpu_version, None, None, {}
+            )
+        if run.stop_event.is_set():
+            pending = [lig for lig in ligands if lig.index not in run.outcomes]
+            run.fail(pending, stop_exc or run.stopped(False))
+
+    @asynccontextmanager
+    async def _slot(
+        self, run: _Execution, sem: asyncio.Semaphore, gpu: bool
+    ) -> AsyncIterator[None]:
+        run.active_waiters += 1
+        acquired = running = False
+        acq = stop = None
+        try:
+            if run.stop_event.is_set():
+                raise run.stopped(gpu)
+            # Only an ongoing stall can still restore compute time.
+            if run.stall_start is None and run.remaining <= 0:
+                run.stop_event.set()
+                raise run.stopped(gpu)
+            if not sem.locked():
+                await sem.acquire()
+                acquired = True
+            else:
+                run.maybe_enter_stall()
+                acq = asyncio.create_task(sem.acquire(), name="docking-acquire")
+                stop = asyncio.create_task(run.stop_event.wait(), name="docking-stop")
+                await asyncio.wait({acq, stop}, return_when=asyncio.FIRST_COMPLETED)
+            if run.stop_event.is_set():
+                raise run.stopped(gpu)
+            # Credit a completed pure stall before evaluating the compute deadline.
+            run.exit_stall()
+            if run.remaining <= 0:
+                run.stop_event.set()
+                raise run.stopped(gpu)
+            run.active_waiters -= 1
+            run.active_runners += 1
+            running = True
+            if acq is not None and stop is not None:
+                acquired = acq.result()
+                acq = None
+                await _cancel_and_drain([stop])
+            yield
+        finally:
+            # Even a cancelled waiter may already own the permit on this tick.
+            if acq is not None and acq.done() and not acq.cancelled():
+                acquired = acq.result()
+            if acquired:
+                sem.release()
+            if running:
+                run.active_runners -= 1
+                run.maybe_enter_stall()
+            else:
+                run.active_waiters -= 1
+                if not run.active_waiters:
+                    run.exit_stall()
+            if acq is not None and stop is not None:
+                await _cancel_and_drain([acq, stop])
 
     async def _run_wave(
         self, run: _Execution, items: list[LigandInputItem], out_dir: Path, *, gpu: bool
     ) -> None:
         sem = self._gpu_sem if gpu else self._cpu_sem
         engine = self.gpu_engine if gpu else self.cpu_engine
-        remaining = run.remaining
-        if remaining <= 0:
-            raise EngineTimeoutError("Docking deadline exceeded")
-        wait_budget = (
-            self._settings.async_queue_wait_timeout_seconds - run.waited
-            if run.on_queue_wait
-            else remaining
-        )
-        start = time.monotonic()
-        acquired = False
-        try:
-            if run.on_queue_start:
-                run.on_queue_start()
-            try:
-                async with asyncio.timeout(wait_budget):
-                    await sem.acquire()
-                    acquired = True
-            except TimeoutError as exc:
-                raise EngineTimeoutError(
-                    f"Timed out waiting for {'GPU' if gpu else 'CPU'} docking slot",
-                    details={"queue_exhausted": True},
-                ) from exc
-            finally:
-                waited = time.monotonic() - start
-                run.waited += waited
-                if run.on_queue_wait:
-                    run.deadline += min(waited, max(0.0, wait_budget))
-                    run.on_queue_wait(waited)
+        async with self._slot(run, sem, gpu):
             budget = min(run.options.timeout_seconds, run.remaining)
             if not gpu and run.multi:
                 budget = min(budget, self._settings.per_ligand_cpu_timeout_seconds)
-            if budget <= 0 or (run.on_queue_wait and waited > wait_budget):
-                raise EngineTimeoutError(
-                    "Docking deadline exceeded", details={"queue_exhausted": True}
-                )
+            if budget <= 0:
+                run.stop_event.set()
+                raise run.stopped(gpu)
             started = time.monotonic()
             try:
                 async with asyncio.timeout(budget):
@@ -372,9 +538,6 @@ class EngineRouter:
             except (EngineRuntimeError, EngineTimeoutError):
                 run.elapsed_ms += (time.monotonic() - started) * 1000
                 raise
-        finally:
-            if acquired:
-                sem.release()
         if gpu:
             run.gpu = result
         else:

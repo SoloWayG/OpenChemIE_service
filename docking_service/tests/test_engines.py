@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +16,7 @@ from app.engines.base import (
     EngineRunOptions,
     LigandInputItem,
 )
-from app.engines.router import EngineRouter, RouterCapabilities
+from app.engines.router import EngineRouter, RouterCapabilities, _cancel_and_drain
 from app.engines.unidock_gpu import UniDockGpuEngine
 from app.engines.vina_cpu import VinaCpuEngine
 from app.errors import EngineRuntimeError, EngineTimeoutError, InputValidationError
@@ -55,6 +56,22 @@ def _ok_result(engine_name: str, idx: int = 0) -> EngineBatchResult:
             idx: EngineLigandResult(index=idx, stem=f"lig_{idx:06d}", parsed=parsed)
         },
     )
+
+
+def _indexed_cpu(errors: dict[int, Exception] | None = None) -> AsyncMock:
+    async def dock(
+        *, ligands: list[LigandInputItem], **kwargs: object
+    ) -> EngineBatchResult:
+        (lig,) = ligands
+        if errors and lig.index in errors:
+            raise errors[lig.index]
+        return _ok_result("vina", lig.index)
+
+    return AsyncMock(side_effect=dock)
+
+
+def _cpu_indices(cpu: AsyncMock) -> list[int]:
+    return sorted(c.kwargs["ligands"][0].index for c in cpu.await_args_list)
 
 
 def test_unidock_always_uses_gpu_batch_even_for_single_ligand(
@@ -259,7 +276,7 @@ async def test_gpu_zero_or_partial(
     proc = AsyncMock()
     proc.return_value.returncode = 0
     monkeypatch.setattr("app.engines.unidock_gpu.run_subprocess_with_cleanup", proc)
-    cpu = AsyncMock(side_effect=[_ok_result("vina", i) for i in range(2)])
+    cpu = _indexed_cpu()
     monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
     ligands = [_sample_ligand(tmp_path, i) for i in range(2)]
     if output is not None:
@@ -298,9 +315,8 @@ async def test_gpu_zero_or_partial(
         with pytest.raises(EngineRuntimeError) as err:
             await execute("gpu")
         assert err.value.error_code == "gpu_empty_output"
-        assert [c.kwargs["ligands"] for c in cpu.await_args_list] == [
-            [lig] for lig in ligands
-        ]
+        assert _cpu_indices(cpu) == [0, 1]
+        assert all(row.parsed for row in result.outcomes.values())
 
 
 @pytest.mark.parametrize("count", [32, 33, 48, 49])
@@ -362,11 +378,17 @@ async def test_mixed_routing(
     elif case in ("fallback", "all_failed"):
         gpu.side_effect = EngineRuntimeError("CUDA")
         if case == "all_failed":
-            cpu.side_effect = [EngineRuntimeError("missing") for _ in range(3)] + [
-                EngineTimeoutError("expired")
-            ]
+            cpu = _indexed_cpu(
+                {
+                    i: EngineTimeoutError("expired")
+                    if i == 1
+                    else EngineRuntimeError("missing")
+                    for i in range(4)
+                }
+            )
         else:
-            cpu.side_effect = [_ok_result("vina", i) for i in (0, 2, 3, 1)]
+            cpu = _indexed_cpu()
+        monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
     elif case == "gpu_timeout":
         gpu.side_effect = EngineTimeoutError("GPU timeout")
     call = router.execute(
@@ -395,18 +417,22 @@ async def test_mixed_routing(
             await call
         assert cpu.await_count == 4
         return
-    if case in ("gpu_timeout", "cpu_only"):
+    if case == "cpu_only":
         with pytest.raises(EngineTimeoutError):
             await call
-        (cpu if case == "gpu_timeout" else gpu).assert_not_awaited()
+        gpu.assert_not_awaited()
         return
     routed = await call
     assert gpu.await_args.kwargs["ligands"] == [inputs[i] for i in (0, 2, 3)]
-    assert cpu.await_args.kwargs["ligands"] == [inputs[1]]
-    assert cpu.await_args.kwargs["out_dir"] == tmp_path / "cpu_split_out"
-    assert (
-        cpu.await_args.kwargs["options"].timeout_seconds
-        < gpu.await_args.kwargs["options"].timeout_seconds
+    split = [
+        c.kwargs["ligands"]
+        for c in cpu.await_args_list
+        if c.kwargs["out_dir"] == tmp_path / "cpu_split_out"
+    ]
+    assert split == [[inputs[1]]]
+    assert all(
+        0 < c.kwargs["options"].timeout_seconds <= 8.5
+        for c in cpu.await_args_list + gpu.await_args_list
     )
     assert "split_gpu_cpu: 1/4" in routed.fallback_reason
     result = routed.batch_result
@@ -416,9 +442,12 @@ async def test_mixed_routing(
             result.engine_name == "vina"
             and "gpu_runtime_error" in routed.fallback_reason
         )
-        assert [c.kwargs["ligands"] for c in cpu.await_args_list] == [
-            [inputs[i]] for i in (0, 2, 3, 1)
-        ]
+        assert _cpu_indices(cpu) == [0, 1, 2, 3]
+        assert all(row.parsed for row in result.outcomes.values())
+        return
+    if case == "gpu_timeout":
+        assert result.engine_name == "vina" and result.outcomes[1].parsed
+        assert all(result.outcomes[i].error_code == "engine_timeout" for i in (0, 2, 3))
         return
     assert result.engine_name == "unidock+vina"
     assert result.gpu_name == "GPU"
@@ -462,15 +491,16 @@ async def test_cpu_recovery_on_all_routes(
     )
     monkeypatch.setattr(router.gpu_engine, "dock_batch", gpu)
     indices = range(1 if route == "split" else 0, 4)
-    effects: list[EngineBatchResult | Exception] = []
+    errors: dict[int, Exception] = {}
     for i in indices:
         if failure == "partial" and i in (0, 3):
-            effects.append(_ok_result("vina", i))
-        elif i == 1 and failure != "runtime":
-            effects.append(EngineTimeoutError("timeout"))
-        else:
-            effects.append(EngineRuntimeError("crash"))
-    cpu = AsyncMock(side_effect=effects)
+            continue
+        errors[i] = (
+            EngineTimeoutError("timeout")
+            if i == 1 and failure != "runtime"
+            else EngineRuntimeError("crash")
+        )
+    cpu = _indexed_cpu(errors)
     monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
     call = router.execute(
         backend="cpu" if route == "cpu" else "auto",
@@ -499,9 +529,7 @@ async def test_cpu_recovery_on_all_routes(
             EngineTimeoutError if failure == "timeout" else EngineRuntimeError
         ):
             await call
-    assert [c.kwargs["ligands"] for c in cpu.await_args_list] == [
-        [inputs[i]] for i in indices
-    ]
+    assert _cpu_indices(cpu) == list(indices)
     assert all(c.kwargs["options"].timeout_seconds == 5 for c in cpu.await_args_list)
 
 
@@ -513,19 +541,19 @@ async def test_gpu_wave_recovery(
     router = EngineRouter(tmp_settings)
     router.capabilities = RouterCapabilities(True, "1", "GPU", None, True, "2", None)
     inputs = [_sample_ligand(tmp_path, i) for i in range(4)]
-    gpu = AsyncMock(
-        side_effect=[
-            _ok_result("unidock"),
-            EngineTimeoutError("late")
-            if case == "timeout"
-            else EngineRuntimeError("CUDA"),
-            EngineRuntimeError("CUDA")
-            if case == "two_cuda"
-            else _ok_result("unidock", 2),
-            _ok_result("unidock", 3),
-        ]
-    )
-    cpu = AsyncMock(side_effect=[_ok_result("vina", i) for i in (1, 2, 3)])
+
+    async def wave(
+        *, ligands: list[LigandInputItem], **kwargs: object
+    ) -> EngineBatchResult:
+        (lig,) = ligands
+        if lig.index == 1 and case == "timeout":
+            raise EngineTimeoutError("late")
+        if lig.index == 1 or (lig.index == 2 and case == "two_cuda"):
+            raise EngineRuntimeError("CUDA")
+        return _ok_result("unidock", lig.index)
+
+    gpu = AsyncMock(side_effect=wave)
+    cpu = _indexed_cpu()
     monkeypatch.setattr(router.gpu_engine, "dock_batch", gpu)
     monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
     result = (
@@ -550,9 +578,7 @@ async def test_gpu_wave_recovery(
         assert all(result.outcomes[i].error for i in (1, 2, 3))
     else:
         assert gpu.await_count == (3 if case == "two_cuda" else 4)
-        assert [c.kwargs["ligands"][0].index for c in cpu.await_args_list] == (
-            [1, 2, 3] if case == "two_cuda" else [1]
-        )
+        assert _cpu_indices(cpu) == ([1, 2, 3] if case == "two_cuda" else [1])
         assert result.engine_name == "unidock+vina"
         assert all(item.parsed for item in result.outcomes.values())
 
@@ -607,7 +633,6 @@ async def test_waiting_single_runs_between_batch_waves(
     monkeypatch: pytest.MonkeyPatch,
     backend: Literal["cpu", "gpu"],
 ) -> None:
-    import asyncio
     from typing import Any
 
     from app.engines.router import RoutedDockingResult
@@ -662,3 +687,333 @@ async def test_waiting_single_runs_between_batch_waves(
         release.set()
         await asyncio.gather(batch, single)
     assert order == [0, 2, 1]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_parallel_branches(
+    tmp_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mixed: bool
+) -> None:
+    tmp_settings.cpu_concurrency = 2
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(True, "1", "GPU", None, True, "2", None)
+    active: set[int] = set()
+    ready = asyncio.Event()
+    finalized: list[int] = []
+
+    async def dock(
+        *, ligands: list[LigandInputItem], **kwargs: object
+    ) -> EngineBatchResult:
+        (lig,) = ligands
+        active.add(lig.index)
+        if len(active) == 2 + int(mixed):
+            ready.set()
+        assert len(active) <= 2 + int(mixed)
+        await ready.wait()
+        await asyncio.sleep(0)
+        active.remove(lig.index)
+        return _ok_result("unidock" if mixed and not lig.index else "vina", lig.index)
+
+    for engine in (router.gpu_engine, router.cpu_engine):
+        monkeypatch.setattr(engine, "dock_batch", dock)
+    async with asyncio.timeout(1):
+        routed = await router.execute(
+            backend="auto" if mixed else "cpu",
+            ligands=[
+                _sample_ligand(tmp_path, i, tors=40 if i else 1) for i in range(5)
+            ],
+            receptor_pdbqt=tmp_path / "rec",
+            work_dir=tmp_path,
+            pocket=PocketInfo(
+                source="explicit_box",
+                center=(0.0,) * 3,
+                size=(20.0,) * 3,
+                grid_points=55**3,
+            ),
+            options=EngineRunOptions("vina", 1, 3.0, 42),
+            deadline_monotonic=time.monotonic() + 10,
+            on_finalized=lambda i, ok: finalized.append(i),
+        )
+    assert sorted(finalized) == list(range(5))
+    assert all(row.parsed for row in routed.batch_result.outcomes.values())
+
+
+@pytest.mark.parametrize("mode", ["async", "sync", "exhausted", "cancel"])
+async def test_cpu_stall_accounting(
+    tmp_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    tmp_settings.cpu_concurrency = 2
+    tmp_settings.async_queue_wait_timeout_seconds = 0.05 if mode == "exhausted" else 1.0
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(False, "1", None, None, True, "2", None)
+    cpu = _indexed_cpu()
+    monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
+    sem = router._cpu_sem
+    await sem.acquire()
+    await sem.acquire()
+    started = asyncio.Event()
+    credits: list[float] = []
+    completed: list[int] = []
+    before = asyncio.all_tasks()
+    task = asyncio.create_task(
+        router.execute(
+            backend="cpu",
+            ligands=[_sample_ligand(tmp_path, i) for i in range(5)],
+            receptor_pdbqt=tmp_path / "rec",
+            work_dir=tmp_path,
+            pocket=PocketInfo(
+                source="explicit_box",
+                center=(0.0,) * 3,
+                size=(20.0,) * 3,
+                grid_points=55**3,
+            ),
+            options=EngineRunOptions("vina", 1, 3.0, 42),
+            deadline_monotonic=time.monotonic() + 0.22,
+            on_queue_start=started.set,
+            on_queue_wait=None if mode == "sync" else credits.append,
+            on_finalized=lambda i, ok: completed.append(i),
+        )
+    )
+    async with asyncio.timeout(2):
+        await started.wait()
+        if mode == "cancel":
+            sem.release()
+            sem.release()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not completed
+        elif mode == "exhausted":
+            with pytest.raises(EngineTimeoutError, match="CPU docking slot"):
+                await task
+            assert sum(credits) == pytest.approx(0.05)
+            assert sorted(completed) == list(range(5))
+            cpu.assert_not_awaited()
+            sem.release()
+            sem.release()
+        else:
+            await asyncio.sleep(0.35 if mode == "async" else 0.06)
+            sem.release()
+            sem.release()
+            result = await task
+            assert sorted(completed) == list(range(5))
+            assert _cpu_indices(cpu) == list(range(5))
+            budget = cpu.await_args_list[0].kwargs["options"].timeout_seconds
+            if mode == "async":
+                assert len(credits) == 1 and credits[0] > 0.22
+                assert result.queue_wait_ms == pytest.approx(1000 * credits[0])
+                assert 0.11 < budget <= 0.165
+            else:
+                assert not credits and result.queue_wait_ms >= 45
+                assert 0 < budget < 0.13
+    assert sem._value == 2
+    assert not (asyncio.all_tasks() - before)
+
+
+async def test_double_cancel_during_drain() -> None:
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def child() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            entered.set()
+            await finish.wait()
+            cleaned.set()
+
+    worker = asyncio.create_task(child())
+    await asyncio.sleep(0)
+    drain = asyncio.create_task(_cancel_and_drain([worker]))
+    async with asyncio.timeout(1):
+        await entered.wait()
+        for _ in range(2):
+            drain.cancel()
+            await asyncio.sleep(0)
+            assert not drain.done()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await drain
+    assert cleaned.is_set() and worker.cancelled()
+
+
+@pytest.mark.parametrize("scenario", ["queue_cap", "sync_expired", "async_expired"])
+async def test_only_idle_batch_gets_queue_credit(
+    tmp_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    tmp_settings.cpu_concurrency = 1
+    expired = scenario != "queue_cap"
+    tmp_settings.async_queue_wait_timeout_seconds = 1.5 if expired else 0.06
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(True, "1", "GPU", None, True, "2", None)
+    await router._cpu_sem.acquire()
+    credits: list[float] = []
+    starts: list[float] = []
+    before = asyncio.all_tasks()
+
+    async def gpu(**kwargs: object) -> EngineBatchResult:
+        if expired:
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                # The engine returns a pose after reaping at its compute deadline.
+                await asyncio.sleep(0.04)
+        else:
+            await asyncio.sleep(0.12)
+        assert not starts
+        return _ok_result("unidock")
+
+    monkeypatch.setattr(router.gpu_engine, "dock_batch", gpu)
+    cpu = _indexed_cpu()
+    monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
+    async with asyncio.timeout(1):
+        routed = await router.execute(
+            backend="auto",
+            ligands=[_sample_ligand(tmp_path, 0), _sample_ligand(tmp_path, 1, tors=40)],
+            receptor_pdbqt=tmp_path / "rec",
+            work_dir=tmp_path,
+            pocket=PocketInfo(
+                source="explicit_box",
+                center=(0.0,) * 3,
+                size=(20.0,) * 3,
+                grid_points=55**3,
+            ),
+            options=EngineRunOptions("vina", 1, 3.0, 42),
+            deadline_monotonic=time.monotonic() + (0.16 if expired else 2),
+            on_queue_start=lambda: starts.append(time.monotonic()),
+            on_queue_wait=None if scenario == "sync_expired" else credits.append,
+        )
+    assert routed.batch_result.outcomes[0].parsed
+    failure = routed.batch_result.outcomes[1]
+    assert failure.error_code == "engine_timeout"
+    if expired:
+        assert failure.error == "Docking deadline exceeded"
+        assert not starts and not credits
+        assert routed.queue_wait_ms == 0
+    else:
+        assert len(starts) == 1 and credits == [0.06]
+        assert "CPU docking slot" in str(failure.error)
+    cpu.assert_not_awaited()
+    assert router._cpu_sem.locked()
+    router._cpu_sem.release()
+    assert not (asyncio.all_tasks() - before)
+
+
+@pytest.mark.parametrize("scenario", ["async_contended", "async_free", "sync_free"])
+async def test_expired_cpu_wave_skips_queue(
+    tmp_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    tmp_settings.cpu_concurrency = 1
+    tmp_settings.async_queue_wait_timeout_seconds = 1.5
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(False, "1", None, None, True, "2", None)
+    sem = router._cpu_sem
+    starts: list[float] = []
+    credits: list[float] = []
+    competitor = None
+
+    async def dock(
+        *, ligands: list[LigandInputItem], **kwargs: object
+    ) -> EngineBatchResult:
+        nonlocal competitor
+        assert [lig.index for lig in ligands] == [0]
+        if scenario == "async_contended":
+            # A different request is first in line when this wave releases its slot.
+            competitor = asyncio.create_task(sem.acquire())
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.04)
+        return _ok_result("vina")
+
+    monkeypatch.setattr(router.cpu_engine, "dock_batch", dock)
+    before = asyncio.all_tasks()
+    try:
+        async with asyncio.timeout(1):
+            routed = await router.execute(
+                backend="cpu",
+                ligands=[_sample_ligand(tmp_path, i) for i in range(3)],
+                receptor_pdbqt=tmp_path / "rec",
+                work_dir=tmp_path,
+                pocket=PocketInfo(
+                    source="explicit_box",
+                    center=(0.0,) * 3,
+                    size=(20.0,) * 3,
+                    grid_points=55**3,
+                ),
+                options=EngineRunOptions("vina", 1, 3.0, 42),
+                deadline_monotonic=time.monotonic() + 0.16,
+                on_queue_start=lambda: starts.append(time.monotonic()),
+                on_queue_wait=None if scenario == "sync_free" else credits.append,
+            )
+            if competitor is not None:
+                await competitor
+        assert routed.batch_result.outcomes[0].parsed
+        for i in (1, 2):
+            failure = routed.batch_result.outcomes[i]
+            assert failure.error_code == "engine_timeout"
+            assert failure.error == "Docking deadline exceeded"
+        assert not starts and not credits
+        assert routed.queue_wait_ms == 0
+    finally:
+        if competitor is not None:
+            await _cancel_and_drain([competitor])
+            if not competitor.cancelled() and competitor.result():
+                sem.release()
+    assert sem._value == 1
+    assert not (asyncio.all_tasks() - before)
+
+
+async def test_stop_drains_inflight_pose_before_failing_pending(
+    tmp_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tmp_settings.cpu_concurrency = 2
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(False, "1", None, None, True, "2", None)
+    started = asyncio.Event()
+    finalized: list[tuple[int, bool]] = []
+
+    async def dock(
+        *, ligands: list[LigandInputItem], **kwargs: object
+    ) -> EngineBatchResult:
+        (lig,) = ligands
+        if lig.index == 0:
+            await started.wait()
+            raise EngineTimeoutError(
+                "queue exhausted", details={"queue_exhausted": True}
+            )
+        assert lig.index == 1
+        started.set()
+        await asyncio.sleep(0)
+        assert finalized == [(0, False)]
+        return _ok_result("vina", 1)
+
+    monkeypatch.setattr(router.cpu_engine, "dock_batch", dock)
+    async with asyncio.timeout(1):
+        routed = await router.execute(
+            backend="cpu",
+            ligands=[_sample_ligand(tmp_path, i) for i in range(4)],
+            receptor_pdbqt=tmp_path / "rec",
+            work_dir=tmp_path,
+            pocket=PocketInfo(
+                source="explicit_box",
+                center=(0.0,) * 3,
+                size=(20.0,) * 3,
+                grid_points=55**3,
+            ),
+            options=EngineRunOptions("vina", 1, 3.0, 42),
+            deadline_monotonic=time.monotonic() + 10,
+            on_finalized=lambda i, ok: finalized.append((i, ok)),
+        )
+    assert finalized == [(0, False), (1, True), (2, False), (3, False)]
+    assert routed.batch_result.outcomes[1].parsed
+    assert all(
+        routed.batch_result.outcomes[i].error_code == "engine_timeout"
+        for i in (0, 2, 3)
+    )

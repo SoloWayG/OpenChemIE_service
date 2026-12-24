@@ -1347,7 +1347,7 @@ async def test_split_timeout_keeps_completed_poses_and_service_error(
 
 
 @pytest.mark.parametrize(
-    "scenario", ["queue", "queue_cap", "sync", "viz", "no_viz", "progress"]
+    "scenario", ["queue", "queue_cap", "sync", "viz", "no_viz", "progress", "reap"]
 )
 async def test_batch_deadlines_and_progress(
     tmp_settings: Settings,
@@ -1400,6 +1400,12 @@ async def test_batch_deadlines_and_progress(
         *, ligands: list[LigandInputItem], **kwargs: Any
     ) -> base.EngineBatchResult:
         idx = ligands[0].index
+        if scenario == "reap" and idx == 1:
+            try:
+                await asyncio.sleep(5)
+            finally:
+                # Finish cleanup after the compute deadline, within the batch grace.
+                await asyncio.sleep(0.105)
         if scenario == "progress" and idx == 1:
             raise EngineRuntimeError("CUDA")
         if scenario == "no_viz":
@@ -1419,7 +1425,7 @@ async def test_batch_deadlines_and_progress(
 
     monkeypatch.setattr(service, "build_docking_visualization_b64", render)
     updates: list[dict[str, Any]] = []
-    waiting = scenario in ("queue", "queue_cap", "sync")
+    waiting = scenario in ("queue", "queue_cap", "sync", "reap")
     if waiting:
         await orch.router._gpu_sem.acquire()
         asyncio.get_running_loop().call_later(0.35, orch.router._gpu_sem.release)
@@ -1444,12 +1450,16 @@ async def test_batch_deadlines_and_progress(
             return
         result = await call
         assert peak == 2
-        if scenario == "queue":
+        if scenario in ("queue", "reap"):
             assert result.metadata.timings_ms.queue_wait > 220
         if scenario == "viz":
             assert any("skipped" in w for w in result.metadata.warnings)
             assert all(row.visualization is None for row in result.results)
-        if scenario == "progress":
+        if scenario == "reap":
+            assert (result.succeeded, result.failed) == (1, 1)
+            assert result.results[0].poses
+            assert result.results[1].error_code == "engine_timeout"
+        elif scenario == "progress":
             assert result.metadata.engine_used == "unidock+vina"
             assert result.failed == 1 and result.succeeded == 3
         else:

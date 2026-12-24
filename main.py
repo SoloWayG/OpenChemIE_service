@@ -38,7 +38,7 @@ except ImportError:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DEFAULT_DOCKING_PROXY_TIMEOUT = 180.0
+DEFAULT_DOCKING_PROXY_TIMEOUT = 210.0
 
 molscribe_model: Any = None
 openchemie_model: Any = None
