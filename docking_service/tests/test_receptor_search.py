@@ -15,6 +15,7 @@ from app.receptor_search import ReceptorSearchService, classify_query
 from app.schemas import (
     BatchDockingRequest,
     ReceptorSearchRequest,
+    ReceptorSearchResponse,
     validate_pdb_id,
     validate_receptor_id,
 )
@@ -513,3 +514,251 @@ async def test_reviewed_species_match_stops_before_trembl(
     assert result.recommended_receptor_id == AF
     assert "Removed organism filter. Verify the species." in result.warnings
     assert "Removed reviewed-only filter." not in result.warnings
+
+
+def _protein(accession, name, **description):
+    return {
+        "primaryAccession": accession,
+        "proteinDescription": {
+            "recommendedName": {"fullName": {"value": name}},
+            **description,
+        },
+    }
+
+
+async def _lookup(tmp_settings, term, responses, organism_id=9606):
+    queries = []
+
+    def handle(request):
+        assert request.url.path == "/uniprotkb/search"
+        queries.append(request.url.params["query"])
+        return httpx.Response(200, json={"results": responses[len(queries) - 1]})
+
+    service = ReceptorSearchService(tmp_settings)
+    req = ReceptorSearchRequest(query=term, organism_id=organism_id)
+    result = ReceptorSearchResponse(query=term, query_type="text")
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            row = await service._uniprot(client, req, result)
+    finally:
+        await service.aclose()
+    return row.get("primaryAccession"), result.warnings, queries
+
+
+@pytest.mark.parametrize("prefix", ["", "human "])
+async def test_prefer_receptor_over_substrate(tmp_settings, prefix):
+    name = "Epidermal growth factor receptor"
+    rows = [
+        _protein("Q12929", name + " kinase substrate 8"),
+        _protein("P00533", name),
+    ]
+    for row in rows:
+        row["organism"] = {"scientificName": "Homo sapiens", "commonName": "Human"}
+    term = prefix + name.lower()
+    accession, warnings, queries = await _lookup(
+        tmp_settings, term, [[], rows] if prefix else [rows]
+    )
+    if prefix:
+        assert queries == [
+            f'protein_name:"{term}" AND organism_id:9606 AND reviewed:true',
+            f"({term}) AND organism_id:9606 AND reviewed:true",
+        ]
+    assert accession == "P00533" and not warnings
+
+
+async def test_hyphenated_short_name(tmp_settings):
+    target = _protein("P35354", "Prostaglandin G/H synthase 2")
+    target["proteinDescription"]["recommendedName"]["shortNames"] = [{"value": "COX-2"}]
+    rows = [_protein("P00403", "Cytochrome c oxidase subunit 2"), target]
+    assert await _lookup(tmp_settings, "COX-2", [rows]) == (
+        "P35354",
+        [],
+        ['protein_name:"COX-2" AND organism_id:9606 AND reviewed:true'],
+    )
+
+
+async def test_comment_hits_do_not_block_species_fallback(tmp_settings):
+    term = "SARS-CoV-2 main protease"
+    humans = [
+        _protein("P57764", "Gasdermin-D"),
+        _protein("Q9NXH9", "tRNA dimethyltransferase"),
+        _protein("Q12929", "Domain protease inhibitor"),
+    ]
+    virus = _protein(
+        "P0DTC1",
+        "Replicase polyprotein 1a",
+        contains=[{"recommendedName": {"fullName": {"value": "Main protease"}}}],
+    )
+    virus["organism"] = {"synonyms": ["SARS-CoV-2"]}
+    assert await _lookup(tmp_settings, term, [[], humans, [], [*humans, virus]]) == (
+        "P0DTC1",
+        ["Removed organism filter. Verify the species."],
+        [
+            f'protein_name:"{term}" AND organism_id:9606 AND reviewed:true',
+            f"({term}) AND organism_id:9606 AND reviewed:true",
+            f'protein_name:"{term}" AND reviewed:true',
+            f"({term}) AND reviewed:true",
+        ],
+    )
+
+
+async def test_reviewed_tokens_before_unreviewed_phrase(tmp_settings):
+    rows = [_protein("Q9Y2G2", "CARD8"), _protein("P03366", "Protease")]
+    assert await _lookup(tmp_settings, "HIV-1 protease", [[], rows], None) == (
+        "P03366",
+        [],
+        [
+            'protein_name:"HIV-1 protease" AND reviewed:true',
+            "(HIV-1 protease) AND reviewed:true",
+        ],
+    )
+
+
+async def test_sanitized_fallback_and_last_warning(tmp_settings):
+    term = "(-HIV-1): +protease* OR [test]!"
+    accession, warnings, queries = await _lookup(
+        tmp_settings, term, [[], [], [], [], [], [{"primaryAccession": "P03366"}]]
+    )
+    assert accession == "P03366"
+    assert warnings == [
+        "Removed organism and reviewed-only filters. Verify the species."
+    ]
+    assert queries[1] == "(HIV-1 protease test) AND organism_id:9606 AND reviewed:true"
+    assert queries[4] == f'protein_name:"{term}" AND organism_id:9606'
+    assert queries[5] == "(HIV-1 protease test)"
+
+
+async def test_gene_synonym_and_stable_tie(tmp_settings):
+    genes = [{"synonyms": [{"value": "MPro"}]}]
+    rows = [
+        _protein("Q12929", "Mpro partner"),
+        {"primaryAccession": "P0DTC1", "genes": genes},
+        {"primaryAccession": "P0DTD1", "genes": genes},
+    ]
+    accession, _, _ = await _lookup(tmp_settings, "Mpro", [rows])
+    assert accession == "P0DTC1"
+
+
+async def test_species_tokens_accept_chain_and_other_names(tmp_settings):
+    for field in ("alternativeNames", "submissionNames", "contains"):
+        name = {"fullName": {"value": "Main protease"}}
+        group = {"recommendedName": name} if field == "contains" else name
+        target = _protein("P0DTC1", "Polyprotein", **{field: [group]})
+        target["organism"] = {"synonyms": ["SARS-CoV-2"]}
+        rows = [_protein("Q12929", "Domain protease inhibitor"), target]
+        accession, warnings, queries = await _lookup(
+            tmp_settings, "SARS-CoV-2 main protease", [[], rows], 2697049
+        )
+        assert accession == "P0DTC1" and not warnings and len(queries) == 2
+
+
+async def test_unrestricted_phrase_fallback_order(tmp_settings):
+    assert await _lookup(tmp_settings, "HIV-1 protease", [[], [], [], []], None) == (
+        None,
+        [],
+        [
+            'protein_name:"HIV-1 protease" AND reviewed:true',
+            "(HIV-1 protease) AND reviewed:true",
+            'protein_name:"HIV-1 protease"',
+            "(HIV-1 protease)",
+        ],
+    )
+
+
+async def test_gene_fallback_order(tmp_settings):
+    expression = '(gene_exact:Mpro OR protein_name:"Mpro")'
+    assert await _lookup(tmp_settings, "Mpro", [[], [], [], []]) == (
+        None,
+        [],
+        [
+            expression + " AND organism_id:9606 AND reviewed:true",
+            expression + " AND organism_id:9606",
+            expression + " AND reviewed:true",
+            expression,
+        ],
+    )
+
+
+async def test_two_token_viral_query_rejects_partial_human_hit(tmp_settings):
+    human = _protein("Q12929", "Domain protease inhibitor")
+    human["organism"] = {"commonName": "Human"}
+    virus = _protein("P03366", "Protease")
+    virus["organism"] = {"synonyms": ["HIV-1"]}
+    accession, warnings, queries = await _lookup(
+        tmp_settings, "HIV-1 protease", [[], [human], [], [human, virus]]
+    )
+    assert accession == "P03366"
+    assert warnings == ["Removed organism filter. Verify the species."]
+    assert len(queries) == 4 and queries[-1] == "(HIV-1 protease) AND reviewed:true"
+
+
+async def test_organism_alone_cannot_match_species_tokens(tmp_settings):
+    row = _protein("Q12929", "Unrelated protein")
+    row["organism"] = {"scientificName": "Homo sapiens"}
+    accession, _, queries = await _lookup(
+        tmp_settings, "Homo sapiens", [[], [row], [], [], [], []]
+    )
+    assert accession is None and len(queries) == 6
+
+
+async def test_primary_gene_beats_exact_synonym_and_protein(tmp_settings):
+    synonym = _protein("Q12929", "EGFR")
+    synonym["genes"] = [{"synonyms": [{"value": "EGFR"}]}]
+    primary = _protein("P00533", "Epidermal growth factor receptor")
+    primary["genes"] = [{"geneName": {"value": "EGFR"}}]
+    accession, _, _ = await _lookup(tmp_settings, "egfr", [[synonym, primary]])
+    assert accession == "P00533"
+
+
+async def test_single_character_tokens_match_species(tmp_settings):
+    rows = [_protein("P14416", "D(2) dopamine receptor")]
+    assert await _lookup(tmp_settings, "D 2", [[], rows, [], [], [], []]) == (
+        "P14416",
+        [],
+        [
+            'protein_name:"D 2" AND organism_id:9606 AND reviewed:true',
+            "(D 2) AND organism_id:9606 AND reviewed:true",
+        ],
+    )
+
+
+async def test_submission_name_ranking(tmp_settings):
+    name = "Epidermal growth factor receptor"
+    rows = [
+        {
+            "primaryAccession": accession,
+            "proteinDescription": {"submissionNames": [{"fullName": {"value": value}}]},
+        }
+        for accession, value in [("Q12929", name + " substrate"), ("P00533", name)]
+    ]
+    # Both rows have an exact name, but only the receptor has an exact submitted name.
+    rows[0]["proteinDescription"]["alternativeNames"] = [{"fullName": {"value": name}}]
+    accession, warnings, _ = await _lookup(tmp_settings, name, [[], [], [], [], rows])
+    assert accession == "P00533" and warnings == ["Removed reviewed-only filter."]
+    accession, _, _ = await _lookup(
+        tmp_settings, "human " + name, [[], [], [], [], rows]
+    )
+    assert accession == "P00533"
+    recommended = _protein("P00519", name)
+    accession, _, _ = await _lookup(tmp_settings, name, [[*rows, recommended]])
+    assert accession == "P00519"
+
+
+async def test_punctuation_and_organism_common_name(tmp_settings):
+    target = _protein("P00533", "Epidermal growth factor receptor")
+    target["genes"] = [{"geneName": {"value": "EGFR"}}]
+    target["organism"] = {"commonName": "Human"}
+    accession, warnings, queries = await _lookup(
+        tmp_settings, "EGFR, human", [[], [target], [], [], [], []]
+    )
+    assert accession == "P00533" and not warnings
+    assert queries[1] == "(EGFR human) AND organism_id:9606 AND reviewed:true"
+
+
+async def test_no_empty_token_query(tmp_settings):
+    assert await _lookup(tmp_settings, '""', []) == (None, [], [])
+    accession, warnings, queries = await _lookup(tmp_settings, "---", [[], [], []])
+    assert accession is None and not warnings
+    assert len(queries) == 3 and all(
+        q.startswith('protein_name:"---"') for q in queries
+    )

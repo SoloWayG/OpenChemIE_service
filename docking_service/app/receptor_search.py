@@ -61,6 +61,108 @@ def _genes(row: dict) -> list[str]:
     ]
 
 
+def _search_tokens(term: str) -> list[str]:
+    cleaned = re.sub(r'["\\\x00-\x1f():^~*?\[\]{}!+&|/<>]', " ", term)
+    return [
+        token
+        for part in cleaned.split()
+        if (token := part.strip("-.,;")) and token not in {"AND", "OR", "NOT"}
+    ]
+
+
+def _uniprot_attempts(term: str, tokens: list[str], organism_id: int | None):
+    organism = f" AND organism_id:{organism_id}" if organism_id else ""
+    reviewed = " AND reviewed:true"
+    any_species = "Removed organism filter. Verify the species."
+    any_status = "Removed reviewed-only filter."
+    unrestricted = "Removed organism and reviewed-only filters. Verify the species."
+    if re.fullmatch("[A-Za-z0-9]+", term):
+        expression = f'(gene_exact:{term} OR protein_name:"{term}")'
+        yield expression + organism + reviewed, None, False
+        yield expression + organism, any_status, False
+        if organism:
+            yield expression + reviewed, any_species, False
+            yield expression, unrestricted, False
+        return
+
+    phrase = f'protein_name:"{term}"'
+    broad = f"({' '.join(tokens)})"
+    if organism:
+        yield phrase + organism + reviewed, None, False
+        if tokens:
+            yield broad + organism + reviewed, None, True
+    warning = any_species if organism else None
+    yield phrase + reviewed, warning, False
+    if tokens:
+        yield broad + reviewed, warning, False
+    yield phrase + organism, any_status, False
+    if tokens:
+        yield broad, unrestricted if organism else any_status, False
+
+
+def _protein_names(description: dict):
+    for group in [description, *(description.get("contains") or [])]:
+        for name in [
+            group.get("recommendedName") or {},
+            *(group.get("alternativeNames") or []),
+            *(group.get("submissionNames") or []),
+        ]:
+            for field in [name.get("fullName"), *(name.get("shortNames") or [])]:
+                if field and field.get("value"):
+                    yield field["value"].casefold()
+
+
+def _display_name(description: dict) -> tuple[str | None, bool]:
+    recommended = description.get("recommendedName") or {}
+    full = (recommended.get("fullName") or {}).get("value")
+    if full:
+        return full, True
+    submitted = (description.get("submissionNames") or [{}])[0]
+    return (submitted.get("fullName") or {}).get("value"), False
+
+
+def _uniprot_score(
+    row: dict, term: str, patterns: list[re.Pattern[str]], require_name_match: bool
+):
+    primary_genes = {gene.casefold() for gene in _genes(row)}
+    synonym_genes = {
+        synonym["value"].casefold()
+        for gene in row.get("genes") or []
+        for synonym in gene.get("synonyms") or []
+        if synonym.get("value")
+    }
+    description = row.get("proteinDescription") or {}
+    proteins = set(_protein_names(description))
+    display, has_recommended = _display_name(description)
+    full = (display or "").casefold()
+    names = "\n".join(primary_genes | synonym_genes | proteins)
+    hits = sum(bool(pattern.search(names)) for pattern in patterns)
+    organism = row.get("organism") or {}
+    combined = "\n".join(
+        [
+            names,
+            organism.get("scientificName") or "",
+            organism.get("commonName") or "",
+            *(organism.get("synonyms") or []),
+        ]
+    ).casefold()
+    combined_hits = sum(bool(pattern.search(combined)) for pattern in patterns)
+    if require_name_match and patterns and (not hits or combined_hits != len(patterns)):
+        return None
+
+    primary = term in primary_genes
+    score = (
+        100 * (term in synonym_genes and not primary)
+        + 95 * (term in proteins)
+        + 30 * (term == full)
+        + 10 * hits
+        + 5 * combined_hits
+    )
+    words = set(term.split())
+    extra = sum(word not in words for word in full.split())
+    return primary, score, has_recommended, -extra, -len(full)
+
+
 def _pdb(
     row: dict,
     req: ReceptorSearchRequest,
@@ -198,28 +300,17 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
                     raise
                 result.query_type = "text"
         term = re.sub(r'["\\\x00-\x1f]', " ", req.query)
-        expression = f'"{term}"'
-        if re.fullmatch("[A-Za-z0-9]+", term):
-            expression = f'(gene_exact:{term} OR protein_name:"{term}")'
-        organism = f" AND organism_id:{req.organism_id}" if req.organism_id else ""
-        attempts = [
-            (expression + organism + " AND reviewed:true", None),
-            (expression + organism, "Removed reviewed-only filter."),
+        term = " ".join(term.split())
+        if not term:
+            return {}
+        tokens = _search_tokens(term)
+        selected = [token for token in tokens if len(token) >= 2] or tokens
+        patterns = [
+            re.compile(rf"(?<!\w){re.escape(token.casefold())}(?!\w)")
+            for token in selected
         ]
-        if organism:
-            attempts.append(
-                (
-                    expression + " AND reviewed:true",
-                    "Removed organism filter. Verify the species.",
-                )
-            )
-            attempts.append(
-                (
-                    expression,
-                    "Removed organism and reviewed-only filters. Verify the species.",
-                )
-            )
-        for query, warning in attempts:
+        attempts = _uniprot_attempts(term, tokens, req.organism_id)
+        for query, warning, require_name_match in attempts:
             data = await _json(
                 client,
                 base + "/search",
@@ -230,18 +321,18 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
                     "fields": "accession,protein_name,gene_names,organism_name",
                 },
             )
-            rows = data["results"]
-            if rows:
+            best = None
+            best_score = None
+            for row in data["results"]:
+                score = _uniprot_score(
+                    row, term.casefold(), patterns, require_name_match
+                )
+                if score is not None and (best_score is None or score > best_score):
+                    best, best_score = row, score
+            if best is not None:
                 if warning:
                     result.warnings.append(warning)
-                return next(
-                    (
-                        row
-                        for row in rows
-                        if term.upper() in [g.upper() for g in _genes(row)]
-                    ),
-                    rows[0],
-                )
+                return best
         return {}
 
     async def _ids(
@@ -292,11 +383,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             target = row.get("primaryAccession")
             result.uniprot_id = target
             description = row.get("proteinDescription") or {}
-            name = (
-                description.get("recommendedName")
-                or (description.get("submissionNames") or [{}])[0]
-            )
-            result.protein_name = (name.get("fullName") or {}).get("value")
+            result.protein_name, _ = _display_name(description)
             genes = _genes(row)
             organism = (row.get("organism") or {}).get("scientificName")
             if target:
@@ -376,7 +463,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
         self, request: ReceptorSearchRequest, kind: str
     ) -> ReceptorSearchResponse:
         key = hashlib.sha256(
-            ("v2:" + kind + request.model_dump_json()).encode()
+            ("v3:" + kind + request.model_dump_json()).encode()
         ).hexdigest()
         path = self.settings.cache_dir / "search_cache" / f"{key}.json"
         timeout = self.settings.receptor_search_timeout_seconds
