@@ -45,6 +45,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DOCKING_PROXY_TIMEOUT = 210.0
 DEFAULT_OPENCHEMIE_DEVICE = "auto"
+PUBLAYNET_HF_REPO = "layoutparser/efficientdet"
+PUBLAYNET_HF_FILENAME = (
+    "PubLayNet/tf_efficientdet_d1/publaynet-tf_efficientdet_d1.pth.tar"
+)
 _CUDA_DEVICE_RE = re.compile(r"^cuda(?::([0-9]+))?$")
 
 molscribe_model: Any = None
@@ -175,6 +179,21 @@ def load_models() -> None:
         and getattr(openchemie_model, "_molscribe", None) is None
     ):
         openchemie_model._molscribe = molscribe_model
+    # LayoutParser's default PubLayNet Dropbox URL returns HTML instead of weights;
+    # pre-initialize pdfparser from the official HuggingFace mirror.
+    init_pdfparser = getattr(openchemie_model, "init_pdfparser", None)
+    if callable(init_pdfparser):
+        try:
+            pdfparser_ckpt_path = _hf_hub_download(
+                repo_id=PUBLAYNET_HF_REPO,
+                filename=PUBLAYNET_HF_FILENAME,
+            )
+            init_pdfparser(ckpt_path=pdfparser_ckpt_path)
+        except Exception:
+            logger.warning(
+                "Failed to pre-initialize PubLayNet PDF parser from HuggingFace",
+                exc_info=True,
+            )
     active_device = device_str
 
 

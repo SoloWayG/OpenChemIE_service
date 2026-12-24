@@ -187,11 +187,17 @@ def test_load_models_uses_cuda_and_shares_molscribe_instance(
             captured["openchemie_device"] = device
             self._molscribe = None
 
+        def init_pdfparser(self, ckpt_path: str | None = None) -> None:
+            captured["pdfparser_ckpt"] = ckpt_path
+
+    def fake_hf_download(**kw: Any) -> str:
+        return f"/cache/{kw['repo_id']}/{kw['filename']}"
+
     monkeypatch.setattr(main, "molscribe_model", None)
     monkeypatch.setattr(main, "openchemie_model", None)
     monkeypatch.setattr(main, "active_device", None)
     monkeypatch.setattr(main, "torch", fake_torch)
-    monkeypatch.setattr(main, "hf_hub_download", lambda **_kw: "/cache/molscribe.pth")
+    monkeypatch.setattr(main, "hf_hub_download", fake_hf_download)
     monkeypatch.setattr(main, "MolScribe", FakeMolScribe)
     monkeypatch.setattr(main, "OpenChemIE", FakeOpenChemIE)
     monkeypatch.setenv("OPENCHEMIE_DEVICE", "auto")
@@ -199,9 +205,15 @@ def test_load_models_uses_cuda_and_shares_molscribe_instance(
     main.load_models()
 
     assert main.active_device == "cuda"
-    assert captured["molscribe_ckpt"] == "/cache/molscribe.pth"
+    assert (
+        captured["molscribe_ckpt"]
+        == "/cache/yujieq/MolScribe/swin_base_char_aux_1m.pth"
+    )
     assert captured["molscribe_device"] == ("torch_device", "cuda")
     assert captured["openchemie_device"] == ("torch_device", "cuda")
+    assert captured["pdfparser_ckpt"] == (
+        f"/cache/{main.PUBLAYNET_HF_REPO}/{main.PUBLAYNET_HF_FILENAME}"
+    )
     assert main.openchemie_model._molscribe is main.molscribe_model
 
 
