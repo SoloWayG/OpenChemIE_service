@@ -9,8 +9,13 @@ services:
     ports:
       - "${OPENCHEMIE_PORT:-8006}:80"
     environment:
+      - OPENCHEMIE_DEVICE=${OPENCHEMIE_DEVICE:-auto}
       - DOCKING_SERVICE_URL=${DOCKING_SERVICE_URL:-http://docking-gpu:8005}
       - DOCKING_PROXY_TIMEOUT=${DOCKING_PROXY_TIMEOUT:-210.0}
+    volumes:
+      - openchemie_hf_cache:/root/.cache
+      - openchemie_easyocr_cache:/root/.EasyOCR
+      - openchemie_torch_cache:/root/.torch
     restart: unless-stopped
     deploy:
       resources:
@@ -86,3 +91,6 @@ services:
 
 volumes:
   docking_cache:
+  openchemie_hf_cache:
+  openchemie_easyocr_cache:
+  openchemie_torch_cache:

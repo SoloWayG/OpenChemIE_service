@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import tempfile
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -12,8 +13,12 @@ import httpx
 import numpy as np
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse
-
 from utils import _clean_molecule_data, _clean_reaction_entities
+
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
 
 try:
     import cv2
@@ -39,14 +44,102 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 DEFAULT_DOCKING_PROXY_TIMEOUT = 210.0
+DEFAULT_OPENCHEMIE_DEVICE = "auto"
+_CUDA_DEVICE_RE = re.compile(r"^cuda(?::([0-9]+))?$")
 
 molscribe_model: Any = None
 openchemie_model: Any = None
+active_device: str | None = None
+
+
+def _is_cuda_available() -> bool:
+    if torch is None:
+        return False
+    try:
+        return bool(torch.cuda.is_available())
+    except Exception:
+        logger.warning("Failed to probe torch.cuda.is_available()", exc_info=True)
+        return False
+
+
+def _resolve_device() -> str:
+    raw = os.getenv("OPENCHEMIE_DEVICE", DEFAULT_OPENCHEMIE_DEVICE).strip().lower()
+    if not raw:
+        raw = DEFAULT_OPENCHEMIE_DEVICE
+
+    if raw == "cpu":
+        return "cpu"
+
+    cuda_available = _is_cuda_available()
+    if raw == "auto":
+        return "cuda" if cuda_available else "cpu"
+
+    match = _CUDA_DEVICE_RE.fullmatch(raw)
+    if match is not None:
+        if not cuda_available:
+            logger.warning(
+                "OPENCHEMIE_DEVICE=%r requested, but CUDA is unavailable; "
+                "falling back to cpu",
+                raw,
+            )
+            return "cpu"
+        index_str = match.group(1)
+        if index_str is not None:
+            index = int(index_str)
+            if torch is not None:
+                try:
+                    count = int(torch.cuda.device_count())
+                except Exception:
+                    logger.warning(
+                        "Failed to query torch.cuda.device_count()", exc_info=True
+                    )
+                    count = 0
+                if count <= 0:
+                    logger.warning(
+                        "OPENCHEMIE_DEVICE=%r requested, but no CUDA devices "
+                        "were reported; falling back to cpu",
+                        raw,
+                    )
+                    return "cpu"
+                if index >= count:
+                    logger.warning(
+                        "OPENCHEMIE_DEVICE=%r out of range (device_count=%d); "
+                        "falling back to cuda",
+                        raw,
+                        count,
+                    )
+                    return "cuda"
+            return f"cuda:{index}"
+        return "cuda"
+
+    logger.warning(
+        "Invalid OPENCHEMIE_DEVICE=%r; falling back to %s",
+        raw,
+        DEFAULT_OPENCHEMIE_DEVICE,
+    )
+    return "cuda" if cuda_available else "cpu"
+
+
+def _to_torch_device(device_str: str) -> Any:
+    if torch is not None:
+        return torch.device(device_str)
+    return device_str
+
+
+def _maybe_empty_cuda_cache() -> None:
+    if (
+        active_device
+        and active_device.startswith("cuda")
+        and torch is not None
+        and _is_cuda_available()
+    ):
+        with suppress(Exception):
+            torch.cuda.empty_cache()
 
 
 def load_models() -> None:
     """Load MolScribe and OpenChemIE OCR models into module globals."""
-    global molscribe_model, openchemie_model
+    global molscribe_model, openchemie_model, active_device
 
     if hf_hub_download is None:
         from huggingface_hub import hf_hub_download as _hf_hub_download
@@ -63,15 +156,26 @@ def load_models() -> None:
     else:
         _OpenChemIE = OpenChemIE
 
-    # device = "cuda" if torch.cuda.is_available() else "cpu"
-    device = "cpu"
-    logger.info("Using %s device", device)
+    device_str = _resolve_device()
+    device_obj = _to_torch_device(device_str)
+    logger.info(
+        "Loading OpenChemIE/MolScribe models on device=%s (cuda_available=%s)",
+        device_str,
+        _is_cuda_available(),
+    )
     molscribe_ckpt_path = _hf_hub_download(
         repo_id="yujieq/MolScribe",
         filename="swin_base_char_aux_1m.pth",
     )
-    molscribe_model = _MolScribe(molscribe_ckpt_path, device=device)
-    openchemie_model = _OpenChemIE(device=device)
+    molscribe_model = _MolScribe(molscribe_ckpt_path, device=device_obj)
+    openchemie_model = _OpenChemIE(device=device_obj)
+    # Reuse the already loaded MolScribe checkpoint to avoid a duplicate GPU/RAM copy.
+    if (
+        hasattr(openchemie_model, "_molscribe")
+        and getattr(openchemie_model, "_molscribe", None) is None
+    ):
+        openchemie_model._molscribe = molscribe_model
+    active_device = device_str
 
 
 @asynccontextmanager
@@ -115,19 +219,27 @@ _T = TypeVar("_T")
 
 
 async def _infer(method: Callable[[Any], _T], argument: Any) -> _T:
-    future = asyncio.get_running_loop().run_in_executor(_ocr_worker, method, argument)
+    def _run_and_release() -> _T:
+        try:
+            return method(argument)
+        finally:
+            _maybe_empty_cuda_cache()
+
+    concurrent_future = _ocr_worker.submit(_run_and_release)
+    loop_future = asyncio.wrap_future(concurrent_future)
     try:
-        return await asyncio.shield(future)
+        return await asyncio.shield(loop_future)
     except asyncio.CancelledError:
-        # Cancel queued jobs immediately; if already running, keep temporary PDFs alive until done.
-        future.cancel()
-        while not future.done():
-            try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
+        # Cancel queued jobs immediately; if already running, wait for the worker
+        # thread to finish so temp PDFs stay intact and CUDA cache is released.
+        if not concurrent_future.cancel():
+            while not loop_future.done():
+                try:
+                    await asyncio.shield(loop_future)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
         raise
 
 
@@ -142,6 +254,8 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "service": "openchemie_ocr",
         "models_loaded": bool(molscribe_model and openchemie_model),
+        "device": active_device,
+        "cuda_available": _is_cuda_available(),
         "docking_proxy_configured": bool(_get_docking_service_url()),
     }
 

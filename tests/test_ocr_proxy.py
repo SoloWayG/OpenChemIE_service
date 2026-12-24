@@ -21,6 +21,8 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """Create a TestClient without loading Torch/OpenChemIE weights."""
     monkeypatch.setattr(main, "molscribe_model", None)
     monkeypatch.setattr(main, "openchemie_model", None)
+    monkeypatch.setattr(main, "active_device", None)
+    monkeypatch.delenv("OPENCHEMIE_DEVICE", raising=False)
     monkeypatch.delenv("DOCKING_SERVICE_URL", raising=False)
     monkeypatch.delenv("DOCKING_PROXY_TIMEOUT", raising=False)
     return TestClient(main.app)
@@ -44,13 +46,19 @@ def _patch_async_client(
     monkeypatch.setattr(main.httpx, "AsyncClient", _factory)
 
 
-def test_health_default_unconfigured(client: TestClient) -> None:
+def test_health_default_unconfigured(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main, "_is_cuda_available", lambda: False)
     resp = client.get("/health")
     assert resp.status_code == 200
     assert resp.json() == {
         "status": "ok",
         "service": "openchemie_ocr",
         "models_loaded": False,
+        "device": None,
+        "cuda_available": False,
         "docking_proxy_configured": False,
     }
 
@@ -61,6 +69,8 @@ def test_health_reflects_models_and_proxy_config(
 ) -> None:
     monkeypatch.setattr(main, "molscribe_model", object())
     monkeypatch.setattr(main, "openchemie_model", object())
+    monkeypatch.setattr(main, "active_device", "cuda")
+    monkeypatch.setattr(main, "_is_cuda_available", lambda: True)
     monkeypatch.setenv("DOCKING_SERVICE_URL", "http://docking-gpu:8000")
 
     resp = client.get("/health")
@@ -69,8 +79,175 @@ def test_health_reflects_models_and_proxy_config(
         "status": "ok",
         "service": "openchemie_ocr",
         "models_loaded": True,
+        "device": "cuda",
+        "cuda_available": True,
         "docking_proxy_configured": True,
     }
+
+
+@pytest.mark.parametrize(
+    ("env_val", "cuda_avail", "device_count", "expected"),
+    [
+        (None, True, 1, "cuda"),
+        (None, False, 0, "cpu"),
+        ("auto", True, 1, "cuda"),
+        ("auto", False, 0, "cpu"),
+        ("cpu", True, 1, "cpu"),
+        ("cuda", True, 1, "cuda"),
+        ("cuda", False, 0, "cpu"),
+        ("cuda:0", True, 1, "cuda:0"),
+        ("cuda:00", True, 1, "cuda:0"),
+        ("cuda:2", True, 1, "cuda"),
+        ("cuda:0", True, 0, "cpu"),
+        ("mps", True, 1, "cuda"),
+        ("bogus", False, 0, "cpu"),
+    ],
+)
+def test_resolve_device_variants(
+    monkeypatch: pytest.MonkeyPatch,
+    env_val: str | None,
+    cuda_avail: bool,
+    device_count: int,
+    expected: str,
+) -> None:
+    from types import SimpleNamespace
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: cuda_avail,
+            device_count=lambda: device_count,
+            empty_cache=lambda: None,
+        ),
+        device=lambda s: f"torch.device({s})",
+    )
+    monkeypatch.setattr(main, "torch", fake_torch)
+    if env_val is None:
+        monkeypatch.delenv("OPENCHEMIE_DEVICE", raising=False)
+    else:
+        monkeypatch.setenv("OPENCHEMIE_DEVICE", env_val)
+
+    assert main._resolve_device() == expected
+
+
+def test_resolve_device_cpu_skips_cuda_probe_and_handles_missing_or_broken_torch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    probed = False
+
+    def _boom() -> bool:
+        nonlocal probed
+        probed = True
+        raise RuntimeError("driver broken")
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=_boom,
+            device_count=_boom,
+            empty_cache=_boom,
+        ),
+    )
+    monkeypatch.setattr(main, "torch", fake_torch)
+    monkeypatch.setenv("OPENCHEMIE_DEVICE", "cpu")
+    assert main._resolve_device() == "cpu"
+    assert probed is False
+
+    monkeypatch.setenv("OPENCHEMIE_DEVICE", "auto")
+    assert main._resolve_device() == "cpu"
+    assert probed is True
+
+    monkeypatch.setattr(main, "torch", None)
+    assert main._resolve_device() == "cpu"
+    assert main._to_torch_device("cpu") == "cpu"
+
+
+def test_load_models_uses_cuda_and_shares_molscribe_instance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    captured: dict[str, Any] = {}
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 1,
+            empty_cache=lambda: None,
+        ),
+        device=lambda s: ("torch_device", s),
+    )
+
+    class FakeMolScribe:
+        def __init__(self, ckpt_path: str, device: Any = None) -> None:
+            captured["molscribe_ckpt"] = ckpt_path
+            captured["molscribe_device"] = device
+
+    class FakeOpenChemIE:
+        def __init__(self, device: Any = None) -> None:
+            captured["openchemie_device"] = device
+            self._molscribe = None
+
+    monkeypatch.setattr(main, "molscribe_model", None)
+    monkeypatch.setattr(main, "openchemie_model", None)
+    monkeypatch.setattr(main, "active_device", None)
+    monkeypatch.setattr(main, "torch", fake_torch)
+    monkeypatch.setattr(main, "hf_hub_download", lambda **_kw: "/cache/molscribe.pth")
+    monkeypatch.setattr(main, "MolScribe", FakeMolScribe)
+    monkeypatch.setattr(main, "OpenChemIE", FakeOpenChemIE)
+    monkeypatch.setenv("OPENCHEMIE_DEVICE", "auto")
+
+    main.load_models()
+
+    assert main.active_device == "cuda"
+    assert captured["molscribe_ckpt"] == "/cache/molscribe.pth"
+    assert captured["molscribe_device"] == ("torch_device", "cuda")
+    assert captured["openchemie_device"] == ("torch_device", "cuda")
+    assert main.openchemie_model._molscribe is main.molscribe_model
+
+
+def test_infer_releases_cuda_cache_after_success_error_and_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    cache_clears: list[int] = []
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device_count=lambda: 1,
+            empty_cache=lambda: cache_clears.append(1),
+        ),
+    )
+    monkeypatch.setattr(main, "torch", fake_torch)
+    monkeypatch.setattr(main, "active_device", "cuda")
+
+    async def scenario() -> None:
+        assert await main._infer(lambda x: x * 2, 21) == 42
+        with pytest.raises(RuntimeError, match="boom"):
+            await main._infer(lambda _x: (_ for _ in ()).throw(RuntimeError("boom")), 1)
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow(_x: int) -> int:
+            started.set()
+            assert release.wait(5)
+            return 99
+
+        task = asyncio.create_task(main._infer(_slow, 1))
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        monkeypatch.setattr(main, "active_device", "cpu")
+        assert await main._infer(lambda x: x + 1, 5) == 6
+
+    asyncio.run(scenario())
+    assert len(cache_clears) == 3
 
 
 def test_docking_unconfigured_returns_503(client: TestClient) -> None:
