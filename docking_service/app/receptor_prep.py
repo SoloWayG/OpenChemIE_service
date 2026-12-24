@@ -31,6 +31,11 @@ _MEEKO_BAD_RESIDUE_KEY_RE = re.compile(
     r"corresponding to key\s+([A-Za-z0-9]*:-?\d+[A-Za-z]?)"
 )
 
+_MEEKO_PADDING_MISMATCH_RE = re.compile(
+    r"Expected\s+\d+\s+paddings\s+for\s+\(\s*([A-Za-z0-9]*:-?\d+[A-Za-z]?)"
+    r"\s*,\s*([A-Za-z0-9]*:-?\d+[A-Za-z]?)\s*\)"
+)
+
 # Standard amino acids + DNA/RNA
 STANDARD_POLYMER_RESIDUES: frozenset[str] = frozenset(
     {
@@ -485,6 +490,8 @@ def _run_pdbfixer_on_pdb_string(
     clean_pdb_text: str,
     options: ReceptorPrepOptions,
     warnings: list[str],
+    *,
+    add_missing_atoms: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     from openmm.app import PDBFile
     from pdbfixer import PDBFixer
@@ -517,6 +524,14 @@ def _run_pdbfixer_on_pdb_string(
     # Do NOT synthesize unminimized C-terminal OXT atoms on truncated chains:
     # PDBFixer places OXT within ~1.8 A of CA (e.g. 8AWG THR A:231), causing false CA-OXT bonds in RDKit/Meeko.
     fixer.missingTerminals = {}
+    if not add_missing_atoms:
+        fixer.missingAtoms = {}
+    rebuilt_keys = sorted(
+        f"{str(res.chain.id).strip()}:{str(res.id).strip()}"
+        f"{(getattr(res, 'insertionCode', None) or '').strip()}"
+        for res, atoms in fixer.missingAtoms.items()
+        if atoms
+    )
     missing_atoms_count = sum(len(atoms) for atoms in fixer.missingAtoms.values())
     if missing_atoms_count > 0:
         fixer.addMissingAtoms()
@@ -537,6 +552,8 @@ def _run_pdbfixer_on_pdb_string(
         "pdbfixer_used": True,
         "replaced_nonstandard": replaced_nonstandard,
         "preserved_nonstandard": preserved_nonstandard,
+        "rebuilt_missing_atom_residues": rebuilt_keys,
+        "pdbfixer_skipped_missing_atoms": not add_missing_atoms,
         "added_missing_heavy_atoms": missing_atoms_count,
         "stripped_phospho_hydrogens": stripped_h,
     }
@@ -619,9 +636,31 @@ def _final_coordinates(
     return residues, protein
 
 
+def _extract_bad_residue_key(
+    exc_text: str, skipped: set[str], rebuilt: set[str]
+) -> str | None:
+    match = _MEEKO_BAD_RESIDUE_KEY_RE.search(exc_text)
+    if match and match.group(1) not in skipped:
+        return match.group(1)
+
+    fallback = None
+    for pair in _MEEKO_PADDING_MISMATCH_RE.finditer(exc_text):
+        # Prefer rebuilt residues across all pairs. Break ties with the second key.
+        for key in dict.fromkeys(reversed(pair.groups())):
+            if key in skipped:
+                continue
+            if key in rebuilt:
+                return key
+            if fallback is None:
+                fallback = key
+    return fallback
+
+
 def _convert_receptor_with_meeko(
     pdb_text: str,
     warnings: list[str],
+    *,
+    rebuilt_residue_keys: set[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Convert protonated receptor PDB string to PDBQT using Meeko 0.9.0 Polymer API."""
     from meeko import PDBQTWriterLegacy, Polymer
@@ -655,17 +694,19 @@ def _convert_receptor_with_meeko(
                 break
             except Exception as retry_exc:
                 last_exc = retry_exc
-                match = _MEEKO_BAD_RESIDUE_KEY_RE.search(str(retry_exc))
+                bad_key = _extract_bad_residue_key(
+                    str(retry_exc),
+                    set(skipped_bad_residues),
+                    rebuilt_residue_keys or set(),
+                )
                 if (
-                    match is None
-                    or match.group(1) in skipped_bad_residues
+                    bad_key is None
                     or len(skipped_bad_residues) >= _MAX_SKIPPED_BAD_RESIDUES
                 ):
                     raise ReceptorPrepError(
                         f"Meeko receptor preparation failed: {retry_exc}",
                         error_code="meeko_receptor_failed",
                     ) from retry_exc
-                bad_key = match.group(1)
                 next_pdb_text = _strip_pdb_residue_keys(current_pdb_text, {bad_key})
                 if next_pdb_text == current_pdb_text:
                     raise ReceptorPrepError(
@@ -751,30 +792,67 @@ def _prepare_receptor_sync(
     short_to_orig = {v: k for k, v in orig_to_short.items()}
     clean_pdb_text = clean_st.make_pdb_string()
 
+    attempt_warnings: list[str] = []
+    fixer_info: dict[str, Any] = {"pdbfixer_used": False}
+    fixed_pdb_text = clean_pdb_text
     if options.run_pdbfixer:
         try:
             fixed_pdb_text, fixer_info = _run_pdbfixer_on_pdb_string(
-                clean_pdb_text, options, warnings
+                clean_pdb_text, options, attempt_warnings
             )
-            for field_name in ("preserved_nonstandard", "replaced_nonstandard"):
-                if short_to_orig and field_name in fixer_info:
-                    fixer_info[field_name] = [
-                        _remap_chain(key, short_to_orig)
-                        for key in fixer_info[field_name]
-                    ]
-            prep_report.update(fixer_info)
         except Exception as exc:
             raise ReceptorPrepError(
                 f"PDBFixer failed on {raw.pdb_id}: {exc}",
                 error_code="pdbfixer_failed",
             ) from exc
-    else:
-        fixed_pdb_text = clean_pdb_text
-        prep_report["pdbfixer_used"] = False
 
-    receptor_pdbqt_text, skipped_bad_residues = _convert_receptor_with_meeko(
-        fixed_pdb_text, warnings
-    )
+    rebuilt_keys = set(fixer_info.get("rebuilt_missing_atom_residues", []))
+    try:
+        if rebuilt_keys:
+            receptor_pdbqt_text, skipped_bad_residues = _convert_receptor_with_meeko(
+                fixed_pdb_text, attempt_warnings, rebuilt_residue_keys=rebuilt_keys
+            )
+        else:
+            receptor_pdbqt_text, skipped_bad_residues = _convert_receptor_with_meeko(
+                fixed_pdb_text, attempt_warnings
+            )
+    except ReceptorPrepError as exc:
+        if (
+            not options.run_pdbfixer
+            or fixer_info.get("added_missing_heavy_atoms", 0) <= 0
+            or exc.error_code != "meeko_receptor_failed"
+        ):
+            raise
+        attempt_warnings = []
+        try:
+            fixed_pdb_text, fixer_info = _run_pdbfixer_on_pdb_string(
+                clean_pdb_text, options, attempt_warnings, add_missing_atoms=False
+            )
+            receptor_pdbqt_text, skipped_bad_residues = _convert_receptor_with_meeko(
+                fixed_pdb_text, attempt_warnings
+            )
+        except Exception as retry_exc:
+            raise ReceptorPrepError(
+                f"Meeko failed after PDBFixer rebuild ({exc}) and hydrogens-only fallback ({retry_exc})",
+                error_code="meeko_receptor_failed",
+            ) from retry_exc
+        warnings.append(
+            "PDBFixer addMissingAtoms likely caused geometry clashes in Meeko. "
+            "Receptor preparation succeeded with the hydrogens-only fallback."
+        )
+
+    warnings.extend(attempt_warnings)
+    if short_to_orig:
+        for field_name in (
+            "preserved_nonstandard",
+            "replaced_nonstandard",
+            "rebuilt_missing_atom_residues",
+        ):
+            if field_name in fixer_info:
+                fixer_info[field_name] = [
+                    _remap_chain(key, short_to_orig) for key in fixer_info[field_name]
+                ]
+    prep_report.update(fixer_info)
     if skipped_bad_residues:
         fixed_pdb_text = _strip_pdb_residue_keys(
             fixed_pdb_text, set(skipped_bad_residues)

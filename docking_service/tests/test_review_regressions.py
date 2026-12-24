@@ -820,6 +820,244 @@ async def test_probe_with_fine_spacing(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("prefix", "rebuilt", "removed"),
+    [
+        ("", {"A:298"}, "A:298"),
+        ("Expected 2 paddings for (A:1, A:63)\n", {"A:298"}, "A:298"),
+        ("", {"A:63"}, "A:63"),
+        ("", {"A:63", "A:298"}, "A:298"),
+        ("", None, "A:298"),
+    ],
+)
+def test_meeko_padding_recovery(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, rebuilt: set[str] | None, removed: str
+) -> None:
+    import sys
+
+    pdb = _minimal_pdb_bytes().decode()
+    leu = "ATOM      5  CA  LEU A  63       1.000   2.000   3.000  1.00 20.00           C\n"
+    tyr = "ATOM      6  CA  TYR A 298       2.000   2.000   3.000  1.00 20.00           C\n"
+    pdb = pdb.replace("TER\n", leu + tyr + "TER\n")
+    error = (
+        prefix
+        + "Expected 10 paddings for (A:63, A:298) with bonds [(15, 17), ...], but got 0"
+    )
+    meeko = Mock()
+    monkeypatch.setitem(sys.modules, "meeko", meeko)
+    build = meeko.Polymer.from_pdb_string
+    build.side_effect = [RuntimeError("strict"), RuntimeError(error), object()]
+    meeko.PDBQTWriterLegacy.write_string_from_polymer.return_value = "ATOM"
+    _, skipped = receptor_prep._convert_receptor_with_meeko(
+        pdb, [], rebuilt_residue_keys=rebuilt
+    )
+    assert skipped == [removed]
+    assert build.call_args.args[0] == pdb.replace(
+        tyr if removed == "A:298" else leu, ""
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "columns"), [(":10", "   10 "), ("A:-1", "A  -1 "), ("A:100A", "A 100A")]
+)
+def test_meeko_padding_recovery_special_keys(
+    monkeypatch: pytest.MonkeyPatch, key: str, columns: str
+) -> None:
+    import sys
+
+    pdb = _minimal_pdb_bytes().decode()
+    atom = (
+        pdb.splitlines()[0]
+        .replace("A   1 ", columns)
+        .replace("ATOM      1", "ATOM      5")
+    )
+    meeko = Mock()
+    monkeypatch.setitem(sys.modules, "meeko", meeko)
+    build = meeko.Polymer.from_pdb_string
+    build.side_effect = [
+        RuntimeError("strict"),
+        RuntimeError(f"Expected 2 paddings for ({key}, A:1)"),
+        object(),
+    ]
+    meeko.PDBQTWriterLegacy.write_string_from_polymer.return_value = "ATOM"
+    _, skipped = receptor_prep._convert_receptor_with_meeko(
+        atom + "\n" + pdb, [], rebuilt_residue_keys={key}
+    )
+    assert skipped == [key]
+    assert build.call_args.args[0] == pdb
+
+
+def test_meeko_padding_recovery_exhausted_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    error = "Expected 10 paddings for (A:63, A:298)"
+    rebuilt = {"A:298"}
+    extract = receptor_prep._extract_bad_residue_key
+    assert extract(error, {"A:298"}, rebuilt) == "A:63"
+    assert extract(error, {"A:63", "A:298"}, rebuilt) is None
+
+    pdb = _minimal_pdb_bytes().decode()
+    atom = pdb.splitlines()[0]
+    pair = [atom.replace("A   1", key) for key in ("A  63", "A 298")]
+    meeko = Mock()
+    monkeypatch.setitem(sys.modules, "meeko", meeko)
+    build = meeko.Polymer.from_pdb_string
+    build.side_effect = RuntimeError(error)
+    with pytest.raises(ReceptorPrepError) as exc:
+        receptor_prep._convert_receptor_with_meeko(
+            "\n".join([*pair, pdb]), [], rebuilt_residue_keys=rebuilt
+        )
+    assert exc.value.error_code == "meeko_receptor_failed"
+    assert build.call_count == 4
+    assert build.call_args_list[2].args[0] == pair[0] + "\n" + pdb
+    assert build.call_args.args[0] == pdb
+
+
+def test_meeko_padding_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    meeko = Mock()
+    monkeypatch.setitem(sys.modules, "meeko", meeko)
+    build = meeko.Polymer.from_pdb_string
+    atom = _minimal_pdb_bytes().decode().splitlines()[0]
+    pdb = "\n".join(atom.replace("A   1", f"A{i:4}") for i in range(1, 13))
+    build.side_effect = [RuntimeError("strict")] + [
+        RuntimeError(f"Expected 2 paddings for (A:1, A:{i})") for i in range(2, 13)
+    ]
+    with pytest.raises(ReceptorPrepError) as error:
+        receptor_prep._convert_receptor_with_meeko(pdb, [])
+    assert error.value.error_code == "meeko_receptor_failed"
+    assert build.call_count == 12
+
+
+@pytest.mark.parametrize("rebuild", [True, False])
+def test_pdbfixer_rebuilt_keys(monkeypatch: pytest.MonkeyPatch, rebuild: bool) -> None:
+    import sys
+
+    fixer = Mock(nonstandardResidues=[])
+    first = Mock(id="298", insertionCode=" ")
+    second = Mock(id="-2", insertionCode="B")
+    first.chain.id = second.chain.id = "A"
+    blank = Mock(id="10", insertionCode=" ")
+    blank.chain.id = " "
+    no_code = Mock(id=" 15 ", insertionCode=None)
+    no_code.chain.id = " B "
+    fixer.missingAtoms = {first: [1, 2], second: [3], blank: [4], no_code: [5]}
+    monkeypatch.setitem(
+        sys.modules, "pdbfixer", Mock(PDBFixer=Mock(return_value=fixer))
+    )
+    monkeypatch.setitem(sys.modules, "openmm.app", Mock())
+    options = ReceptorPrepOptions()
+    _, info = receptor_prep._run_pdbfixer_on_pdb_string(
+        "", options, [], add_missing_atoms=rebuild
+    )
+    assert info["rebuilt_missing_atom_residues"] == (
+        [":10", "A:-2B", "A:298", "B:15"] if rebuild else []
+    )
+    assert info["added_missing_heavy_atoms"] == (5 if rebuild else 0)
+    assert info["pdbfixer_skipped_missing_atoms"] is not rebuild
+    assert fixer.addMissingAtoms.call_count == int(rebuild)
+    if not rebuild:
+        assert fixer.missingAtoms == {}
+    fixer.addMissingHydrogens.assert_called_once_with(pH=options.ph)
+
+
+@pytest.mark.parametrize(
+    "mode", ["disabled", "fallback", "no_atoms", "other_error", "both_fail", "success"]
+)
+def test_receptor_hydrogens_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    pdb = _minimal_pdb_bytes().decode()
+    clean = gemmi.read_pdb_string(pdb)
+    fallback = pdb.replace("1.458", "3.458")
+    pdbqt = "REMARK converted\n" + fallback
+    clean[0][0].name = "AA"
+    monkeypatch.setattr(receptor_prep.gemmi, "read_structure", Mock())
+    monkeypatch.setattr(
+        receptor_prep,
+        "_extract_structure_inventory",
+        Mock(return_value=(clean, [], {}, [], {}, ["inventory"])),
+    )
+    calls = []
+    count = 0 if mode == "no_atoms" else 3
+
+    def fix(text, options, warnings, *, add_missing_atoms=True):
+        calls.append((text, add_missing_atoms))
+        warnings.append("first" if add_missing_atoms else "retry")
+        added = count if add_missing_atoms else 0
+        return (pdb.replace("1.458", "2.458") if added else fallback), {
+            "added_missing_heavy_atoms": added,
+            "rebuilt_missing_atom_residues": ["A:1"] if added else [],
+            "pdbfixer_skipped_missing_atoms": not add_missing_atoms,
+            "preserved_nonstandard": ["A:SEP:4"],
+            "replaced_nonstandard": ["A:MSE:5->MET"],
+        }
+
+    code = "empty_receptor_pdbqt" if mode == "other_error" else "meeko_receptor_failed"
+
+    def convert(text, warnings, **kwargs):
+        if mode == "disabled":
+            assert not kwargs
+            raise ReceptorPrepError("failed", error_code=code)
+        if len(calls) == 1:
+            assert kwargs == ({"rebuilt_residue_keys": {"A:1"}} if count else {})
+            if mode != "success":
+                warnings.append("discard")
+                raise ReceptorPrepError("failed", error_code=code)
+        else:
+            assert text == fallback and not kwargs
+            if mode == "both_fail":
+                raise RuntimeError("retry failed")
+            return pdbqt, []
+        return text, []
+
+    monkeypatch.setattr(receptor_prep, "_run_pdbfixer_on_pdb_string", fix)
+    monkeypatch.setattr(receptor_prep, "_convert_receptor_with_meeko", convert)
+    raw = RawStructure("4PXZ", tmp_path / "raw.pdb", "pdb", "hash", False)
+    options = ReceptorPrepOptions(run_pdbfixer=mode != "disabled")
+    expected_calls = {"disabled": 0, "no_atoms": 1, "other_error": 1, "both_fail": 2}
+    if mode in expected_calls:
+        with pytest.raises(ReceptorPrepError) as error:
+            receptor_prep._prepare_receptor_sync(raw, options, tmp_path, "key")
+        assert error.value.error_code == code
+        assert len(calls) == expected_calls[mode]
+        assert not (tmp_path / "meta.json").exists()
+        return
+
+    rec = receptor_prep._prepare_receptor_sync(raw, options, tmp_path, "key")
+    if mode == "success":
+        assert len(calls) == 1
+        assert rec.prep_report["rebuilt_missing_atom_residues"] == ["AA:1"]
+        return
+    assert calls == [(clean.make_pdb_string(), True), (clean.make_pdb_string(), False)]
+    assert rec.prep_report["pdbfixer_skipped_missing_atoms"] is True
+    assert rec.prep_report["added_missing_heavy_atoms"] == 0
+    assert rec.prep_report["rebuilt_missing_atom_residues"] == []
+    assert rec.prep_report["preserved_nonstandard"] == ["AA:SEP:4"]
+    assert rec.prep_report["replaced_nonstandard"] == ["AA:MSE:5->MET"]
+    assert len(rec.warnings) == 3
+    assert "inventory" in rec.warnings and "retry" in rec.warnings
+    assert any("hydrogens-only" in warning for warning in rec.warnings)
+    data = rec.clean_pdb_path.read_bytes()
+    assert data == fallback.encode()
+    meta = json.loads((tmp_path / "meta.json").read_bytes())
+    assert meta["clean_pdb_sha256"] == hashlib.sha256(data).hexdigest()
+    assert rec.receptor_pdbqt_path.read_bytes() == pdbqt.encode()
+    assert meta["pdbqt_sha256"] == hashlib.sha256(pdbqt.encode()).hexdigest()
+    coords = [
+        (0.0, 0.0, 0.0),
+        (3.458, 0.0, 0.0),
+        (2.009, 1.42, 0.0),
+        (1.251, 2.39, 0.0),
+    ]
+    assert rec.residue_coords == {"AA:1": coords}
+    assert rec.protein_coords == coords
+    assert meta["protein_coords"] == [list(point) for point in coords]
+    assert meta["residue_coords"] == {"AA:1": meta["protein_coords"]}
+    assert meta["prep_report"] == rec.prep_report and meta["warnings"] == rec.warnings
+
+
 def test_meeko_iterative_bad_residue_deletion_and_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
