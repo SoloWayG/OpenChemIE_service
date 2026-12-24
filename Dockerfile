@@ -1,4 +1,5 @@
-FROM nvidia/cuda:12.2.0-runtime-ubuntu22.04
+ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:12.1.1-runtime-ubuntu22.04
+FROM ${CUDA_RUNTIME_IMAGE}
 
 ARG APP_DIR=/app
 WORKDIR "$APP_DIR"

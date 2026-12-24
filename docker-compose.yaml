@@ -1,20 +1,23 @@
 services:
   web:
     container_name: 'openchemie-service'
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CUDA_RUNTIME_IMAGE: "${CUDA_RUNTIME_IMAGE:-nvidia/cuda:12.1.1-runtime-ubuntu22.04}"
     ports:
-      - "8000:80"
+      - "${OPENCHEMIE_PORT:-8006}:80"
     environment:
-      - DOCKING_SERVICE_URL=${DOCKING_SERVICE_URL:-}
+      - DOCKING_SERVICE_URL=${DOCKING_SERVICE_URL:-http://docking-gpu:8005}
       - DOCKING_PROXY_TIMEOUT=${DOCKING_PROXY_TIMEOUT:-210.0}
-    volumes:
-      - .:/app
+    restart: unless-stopped
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: all
+              count: 1
               capabilities: [gpu]
 
   retrosynthesis-api:
@@ -35,17 +38,22 @@ services:
       context: ./docking_service
       dockerfile: Dockerfile.gpu
       args:
-        CUDA_ARCHS: "${CUDA_ARCHS:-70;80;86;89;90;120}"
+        CUDA_DEVEL_IMAGE: "${CUDA_DEVEL_IMAGE:-nvidia/cuda:12.1.1-devel-ubuntu22.04}"
+        CUDA_RUNTIME_IMAGE: "${CUDA_RUNTIME_IMAGE:-nvidia/cuda:12.1.1-runtime-ubuntu22.04}"
+        CUDA_ARCHS: "${CUDA_ARCHS:-70;80}"
     ports:
       - "${DOCKING_PORT:-8005}:8005"
     environment:
       DOCKING_DEFAULT_BACKEND: auto
       DOCKING_GPU_CONCURRENCY: "${DOCKING_GPU_CONCURRENCY:-1}"
       DOCKING_CPU_CONCURRENCY: "${DOCKING_CPU_CONCURRENCY:-2}"
-      DOCKING_PREP_WORKERS: "${DOCKING_PREP_WORKERS:-4}"
-      DOCKING_PER_LIGAND_CPU_TIMEOUT_SECONDS: "${DOCKING_PER_LIGAND_CPU_TIMEOUT_SECONDS:-120.0}"
-      DOCKING_CPU_THREADS_PER_JOB: "${DOCKING_CPU_THREADS_PER_JOB:-4}"
+      DOCKING_CPU_THREADS_PER_JOB: "${DOCKING_CPU_THREADS_PER_JOB:-3}"
+      DOCKING_PREP_WORKERS: "${DOCKING_PREP_WORKERS:-2}"
       DOCKING_JOB_TIMEOUT_SECONDS: "${DOCKING_JOB_TIMEOUT_SECONDS:-180}"
+      DOCKING_MAX_ASYNC_JOB_TIMEOUT_SECONDS: "${DOCKING_MAX_ASYNC_JOB_TIMEOUT_SECONDS:-7200}"
+      DOCKING_PER_LIGAND_CPU_TIMEOUT_SECONDS: "${DOCKING_PER_LIGAND_CPU_TIMEOUT_SECONDS:-120.0}"
+      DOCKING_GPU_WAVE_SIZE: "${DOCKING_GPU_WAVE_SIZE:-64}"
+      DOCKING_GPU_MAX_LIGAND_TORSIONS: "${DOCKING_GPU_MAX_LIGAND_TORSIONS:-32}"
     volumes:
       - docking_cache:/var/cache/docking
     restart: unless-stopped
