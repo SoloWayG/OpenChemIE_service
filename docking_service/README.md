@@ -19,7 +19,7 @@ Supports both **CUDA GPU** (**Uni-Dock 1.2.0**) and **CPU** (**AutoDock Vina 1.2
 - **Reliability & safety:**
   - Strict subprocess isolation (`start_new_session=True`, `os.killpg` + bounded reap on timeout or client disconnect).
   - Bounded `gpu_concurrency`, `cpu_concurrency`, `max_queue_size`, total request deadline (`HTTP 504`), and `idempotency_key` for async batch jobs.
-  - Hard guard against Uni-Dock 1.2.0 GPU limits (`81^3 = 531,441` grid points, `<=300` ligand atoms, `<=48` torsions) with automatic CPU fallback in `backend="auto"` and explicit `422` in `backend="gpu"`.
+  - Hard guard against Uni-Dock 1.2.0 GPU limits (`81^3 = 531,441` grid points, `<=300` ligand atoms, `<=32` torsions by default) with per-ligand CPU fallback for oversized ligands and whole-batch CPU fallback for oversized grids in `backend="auto"` and explicit `422` in `backend="gpu"`.
   - Backward-compatible legacy `POST /docking/?smiles=...&pdb_id=...` contract for `chemical-mcp-server`.
 
 ## Quick Start (Docker Compose)
