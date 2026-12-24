@@ -578,7 +578,7 @@ async def test_hyphenated_short_name(tmp_settings):
 
 
 async def test_comment_hits_do_not_block_species_fallback(tmp_settings):
-    term = "SARS-CoV-2 main protease"
+    term = "Xyz-9 main protease"
     humans = [
         _protein("P57764", "Gasdermin-D"),
         _protein("Q9NXH9", "tRNA dimethyltransferase"),
@@ -589,7 +589,7 @@ async def test_comment_hits_do_not_block_species_fallback(tmp_settings):
         "Replicase polyprotein 1a",
         contains=[{"recommendedName": {"fullName": {"value": "Main protease"}}}],
     )
-    virus["organism"] = {"synonyms": ["SARS-CoV-2"]}
+    virus["organism"] = {"synonyms": ["Xyz-9"]}
     assert await _lookup(tmp_settings, term, [[], humans, [], [*humans, virus]]) == (
         "P0DTC1",
         ["Removed organism filter. Verify the species."],
@@ -615,7 +615,7 @@ async def test_reviewed_tokens_before_unreviewed_phrase(tmp_settings):
 
 
 async def test_sanitized_fallback_and_last_warning(tmp_settings):
-    term = "(-HIV-1): +protease* OR [test]!"
+    term = "(-Xyz-9): +protease* OR [test]!"
     accession, warnings, queries = await _lookup(
         tmp_settings, term, [[], [], [], [], [], [{"primaryAccession": "P03366"}]]
     )
@@ -623,9 +623,9 @@ async def test_sanitized_fallback_and_last_warning(tmp_settings):
     assert warnings == [
         "Removed organism and reviewed-only filters. Verify the species."
     ]
-    assert queries[1] == "(HIV-1 protease test) AND organism_id:9606 AND reviewed:true"
+    assert queries[1] == "(Xyz-9 protease test) AND organism_id:9606 AND reviewed:true"
     assert queries[4] == f'protein_name:"{term}" AND organism_id:9606'
-    assert queries[5] == "(HIV-1 protease test)"
+    assert queries[5] == "(Xyz-9 protease test)"
 
 
 async def test_gene_synonym_and_stable_tie(tmp_settings):
@@ -679,17 +679,104 @@ async def test_gene_fallback_order(tmp_settings):
     )
 
 
-async def test_two_token_viral_query_rejects_partial_human_hit(tmp_settings):
-    human = _protein("Q12929", "Domain protease inhibitor")
-    human["organism"] = {"commonName": "Human"}
+async def test_non_human_organism_in_query_relaxes_default_human_filter(tmp_settings):
     virus = _protein("P03366", "Protease")
     virus["organism"] = {"synonyms": ["HIV-1"]}
+    human_homolog = _protein("Q5VVQ6", "Ubiquitin thioesterase OTU1")
+    human_homolog["proteinDescription"]["alternativeNames"] = [
+        {"fullName": {"value": "HIV-1-induced protease 7"}}
+    ]
+    human_homolog["organism"] = {"scientificName": "Homo sapiens"}
+
+    # Even with default organism_id=9606, viral P03366 beats human Q5VVQ6.
     accession, warnings, queries = await _lookup(
-        tmp_settings, "HIV-1 protease", [[], [human], [], [human, virus]]
+        tmp_settings, "HIV-1 protease", [[], [human_homolog, virus]]
     )
     assert accession == "P03366"
+    assert warnings == [
+        "Query mentions a non-human organism; ignored default human organism_id=9606."
+    ]
+    assert len(queries) == 2
+    assert all("organism_id:9606" not in q for q in queries)
+    assert queries[-1] == "(HIV-1 protease) AND reviewed:true"
+
+    # Explicit organism_id=None also ranks viral P03366 above human Q5VVQ6 via organism hit bonus.
+    accession_none, warnings_none, _ = await _lookup(
+        tmp_settings, "HIV-1 protease", [[], [human_homolog, virus]], organism_id=None
+    )
+    assert accession_none == "P03366" and not warnings_none
+
+    # Non-human broad+reviewed rejects partial human comment hits and falls back to unreviewed viral hit.
+    partial_human = _protein("Q12929", "Domain protease inhibitor")
+    partial_human["organism"] = {"scientificName": "Homo sapiens"}
+    unreviewed_virus = _protein("P0DTC1", "Main protease")
+    unreviewed_virus["organism"] = {"synonyms": ["SARS-CoV-2"]}
+    acc_sars, warn_sars, q_sars = await _lookup(
+        tmp_settings,
+        "SARS-CoV-2 main protease",
+        [[], [partial_human], [], [unreviewed_virus]],
+    )
+    assert acc_sars == "P0DTC1"
+    assert (
+        "Query mentions a non-human organism; ignored default human organism_id=9606."
+        in warn_sars
+    )
+    assert "Removed reviewed-only filter." in warn_sars
+    assert len(q_sars) == 4
+
+
+async def test_explicit_human_single_gene_and_non_default_organism_preserved(
+    tmp_settings,
+):
+    # Single-word human HGNC gene symbol "SARS" must keep organism_id=9606.
+    sars_gene = _protein("P49591", "Serine--tRNA ligase, cytoplasmic")
+    sars_gene["genes"] = [{"geneName": {"value": "SARS"}}]
+    sars_gene["organism"] = {"scientificName": "Homo sapiens"}
+    acc_sars, warn_sars, q_sars = await _lookup(tmp_settings, "SARS", [[sars_gene]])
+    assert acc_sars == "P49591" and not warn_sars
+    assert q_sars == [
+        '(gene_exact:SARS OR protein_name:"SARS") AND organism_id:9606 AND reviewed:true'
+    ]
+
+    # Explicit "human" / "H. sapiens" preserves organism_id=9606 even with a viral token.
+    human = _protein("Q5VVQ6", "HIV-1-induced protease 7")
+    human["organism"] = {"commonName": "Human"}
+    accession, warnings, queries = await _lookup(
+        tmp_settings, "human HIV-1-induced protease 7", [[], [human]]
+    )
+    assert accession == "Q5VVQ6" and not warnings
+    assert all("organism_id:9606" in q for q in queries)
+
+    human_hs = _protein("Q5VVQ6", "HIV-1-induced protease 7")
+    human_hs["organism"] = {"scientificName": "Homo sapiens", "commonName": "Human"}
+    acc_hs, warn_hs, q_hs = await _lookup(
+        tmp_settings, "H. sapiens HIV-1-induced protease 7", [[], [human_hs]]
+    )
+    assert acc_hs == "Q5VVQ6" and not warn_hs
+    assert all("organism_id:9606" in q for q in q_hs)
+
+    # Explicit non-default organism_id (mouse=10090) is preserved.
+    mouse = _protein("Q01279", "Epidermal growth factor receptor")
+    mouse["genes"] = [{"geneName": {"value": "Egfr"}}]
+    mouse["organism"] = {"commonName": "Mouse"}
+    accession_m, warnings_m, queries_m = await _lookup(
+        tmp_settings, "mouse EGFR", [[], [mouse]], organism_id=10090
+    )
+    assert accession_m == "Q01279" and not warnings_m
+    assert all("organism_id:10090" in q for q in queries_m)
+
+
+async def test_two_token_unknown_species_query_rejects_partial_human_hit(tmp_settings):
+    human = _protein("Q12929", "Domain protease inhibitor")
+    human["organism"] = {"commonName": "Human"}
+    other = _protein("P99999", "Protease")
+    other["organism"] = {"synonyms": ["T4-phage"]}
+    accession, warnings, queries = await _lookup(
+        tmp_settings, "T4-phage protease", [[], [human], [], [human, other]]
+    )
+    assert accession == "P99999"
     assert warnings == ["Removed organism filter. Verify the species."]
-    assert len(queries) == 4 and queries[-1] == "(HIV-1 protease) AND reviewed:true"
+    assert len(queries) == 4 and queries[-1] == "(T4-phage protease) AND reviewed:true"
 
 
 async def test_organism_alone_cannot_match_species_tokens(tmp_settings):

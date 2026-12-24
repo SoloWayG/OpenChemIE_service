@@ -24,6 +24,24 @@ from .singleflight import SingleFlight
 _ACCESSION = re.compile(
     r"(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})"
 )
+_EXPLICIT_HUMAN_RE = re.compile(
+    r"\b(?:human|homo\s+sapiens|h\.?\s*sapiens)\b", re.IGNORECASE
+)
+_NON_HUMAN_ORGANISM_RE = re.compile(
+    r"\b(?:"
+    r"hiv(?:[- ]?[12])?|sars[- ]?cov(?:[- ]?2)?|covid[- ]?19|mers[- ]?cov|"
+    r"hcv|hbv|influenza|ebola|zika|dengue|hsv(?:[- ]?[12])?|hcmv|cmv|hpv|rsv|"
+    r"coronavirus|retrovirus|viral|virus|"
+    r"e\.?\s*coli|escherichia|m\.?\s*tuberculosis|mycobacterium|"
+    r"s\.?\s*aureus|staphylococcus|p\.?\s*aeruginosa|pseudomonas|"
+    r"h\.?\s*pylori|helicobacter|plasmodium|p\.?\s*falciparum|"
+    r"candida|aspergillus|yeast|s\.?\s*cerevisiae|saccharomyces|"
+    r"bacterial|bacteria|fungal|"
+    r"mouse|murine|mus\s+musculus|rat|rattus|bovine|bos\s+taurus|"
+    r"porcine|sus\s+scrofa|canine|zebrafish|danio\s+rerio|drosophila|arabidopsis"
+    r")\b",
+    re.IGNORECASE,
+)
 _EXCLUDED = SOLVENT_AND_BUFFER_RESNAMES | SUPPORTED_IONS | COMMON_COFACTORS
 _GRAPHQL = """query Receptors($ids: [String!]!) {
  entries(entry_ids: $ids) {
@@ -70,7 +88,31 @@ def _search_tokens(term: str) -> list[str]:
     ]
 
 
-def _uniprot_attempts(term: str, tokens: list[str], organism_id: int | None):
+def _effective_organism_id(
+    term: str, organism_id: int | None
+) -> tuple[int | None, str | None, bool]:
+    # Never override single-token gene symbols (e.g. human HGNC gene "SARS").
+    if (
+        organism_id == 9606
+        and not re.fullmatch(r"[A-Za-z0-9]+", term)
+        and not _EXPLICIT_HUMAN_RE.search(term)
+        and _NON_HUMAN_ORGANISM_RE.search(term)
+    ):
+        return (
+            None,
+            "Query mentions a non-human organism; ignored default human organism_id=9606.",
+            True,
+        )
+    return organism_id, None, False
+
+
+def _uniprot_attempts(
+    term: str,
+    tokens: list[str],
+    organism_id: int | None,
+    *,
+    strict_broad_reviewed: bool = False,
+):
     organism = f" AND organism_id:{organism_id}" if organism_id else ""
     reviewed = " AND reviewed:true"
     any_species = "Removed organism filter. Verify the species."
@@ -94,7 +136,7 @@ def _uniprot_attempts(term: str, tokens: list[str], organism_id: int | None):
     warning = any_species if organism else None
     yield phrase + reviewed, warning, False
     if tokens:
-        yield broad + reviewed, warning, False
+        yield broad + reviewed, warning, strict_broad_reviewed
     yield phrase + organism, any_status, False
     if tokens:
         yield broad, unrestricted if organism else any_status, False
@@ -122,7 +164,12 @@ def _display_name(description: dict) -> tuple[str | None, bool]:
 
 
 def _uniprot_score(
-    row: dict, term: str, patterns: list[re.Pattern[str]], require_name_match: bool
+    row: dict,
+    term: str,
+    patterns: list[re.Pattern[str]],
+    require_name_match: bool,
+    *,
+    prefer_non_human: bool = False,
 ):
     primary_genes = {gene.casefold() for gene in _genes(row)}
     synonym_genes = {
@@ -138,22 +185,31 @@ def _uniprot_score(
     names = "\n".join(primary_genes | synonym_genes | proteins)
     hits = sum(bool(pattern.search(names)) for pattern in patterns)
     organism = row.get("organism") or {}
-    combined = "\n".join(
+    org_text = "\n".join(
         [
-            names,
             organism.get("scientificName") or "",
             organism.get("commonName") or "",
             *(organism.get("synonyms") or []),
         ]
     ).casefold()
+    org_hits = sum(bool(pattern.search(org_text)) for pattern in patterns)
+    combined = f"{names}\n{org_text}"
     combined_hits = sum(bool(pattern.search(combined)) for pattern in patterns)
     if require_name_match and patterns and (not hits or combined_hits != len(patterns)):
+        return None
+    sci_name = (organism.get("scientificName") or "").casefold()
+    common_name = (organism.get("commonName") or "").casefold()
+    is_human_organism = "homo sapiens" in sci_name or (
+        common_name == "human" and "virus" not in sci_name
+    )
+    if prefer_non_human and org_hits == 0 and is_human_organism:
         return None
 
     primary = term in primary_genes
     score = (
         100 * (term in synonym_genes and not primary)
         + 95 * (term in proteins)
+        + 40 * org_hits
         + 30 * (term == full)
         + 10 * hits
         + 5 * combined_hits
@@ -309,7 +365,15 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             re.compile(rf"(?<!\w){re.escape(token.casefold())}(?!\w)")
             for token in selected
         ]
-        attempts = _uniprot_attempts(term, tokens, req.organism_id)
+        effective_organism_id, organism_override_warning, prefer_non_human = (
+            _effective_organism_id(term, req.organism_id)
+        )
+        attempts = _uniprot_attempts(
+            term,
+            tokens,
+            effective_organism_id,
+            strict_broad_reviewed=prefer_non_human,
+        )
         for query, warning, require_name_match in attempts:
             data = await _json(
                 client,
@@ -325,11 +389,17 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             best_score = None
             for row in data["results"]:
                 score = _uniprot_score(
-                    row, term.casefold(), patterns, require_name_match
+                    row,
+                    term.casefold(),
+                    patterns,
+                    require_name_match,
+                    prefer_non_human=prefer_non_human and require_name_match,
                 )
                 if score is not None and (best_score is None or score > best_score):
                     best, best_score = row, score
             if best is not None:
+                if organism_override_warning:
+                    result.warnings.append(organism_override_warning)
                 if warning:
                     result.warnings.append(warning)
                 return best
@@ -463,7 +533,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
         self, request: ReceptorSearchRequest, kind: str
     ) -> ReceptorSearchResponse:
         key = hashlib.sha256(
-            ("v3:" + kind + request.model_dump_json()).encode()
+            ("v4:" + kind + request.model_dump_json()).encode()
         ).hexdigest()
         path = self.settings.cache_dir / "search_cache" / f"{key}.json"
         timeout = self.settings.receptor_search_timeout_seconds
