@@ -1,8 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
+ARG CUDA_DEVEL_IMAGE="nvidia/cuda:12.8.1-devel-ubuntu22.04"
+ARG CUDA_RUNTIME_IMAGE="nvidia/cuda:12.8.1-runtime-ubuntu22.04"
 ARG CUDA_ARCHS="70;80;86;89;90;120"
 
-FROM nvidia/cuda:12.8.1-devel-ubuntu22.04 AS builder
+FROM ${CUDA_DEVEL_IMAGE} AS builder
 
 ARG CUDA_ARCHS
 ENV DEBIAN_FRONTEND=noninteractive
@@ -43,7 +45,7 @@ RUN git clone --depth 1 --branch 4.2.4 https://github.com/Discngine/fpocket.git 
     ldd /usr/local/bin/fpocket
 
 
-FROM nvidia/cuda:12.8.1-runtime-ubuntu22.04 AS runtime
+FROM ${CUDA_RUNTIME_IMAGE} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
