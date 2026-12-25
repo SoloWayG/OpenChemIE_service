@@ -92,6 +92,36 @@ _GREEK_ABBREV: dict[str, str] = {
     "kappa": "k",
     "sigma": "s",
 }
+_PARTNER_QUERY_RE = re.compile(
+    r"\b(?:interacting|interaction|binding|associated|regulated|regulator|regulatory)\b",
+    re.IGNORECASE,
+)
+_PARTNER_PROTEIN_RE = re.compile(
+    r"\b(?:interacting|interaction|binding|associated|regulated|regulator|regulatory)\s+protein\b",
+    re.IGNORECASE,
+)
+
+
+def _query_alias_forms(term: str) -> tuple[set[str], set[str]]:
+    cleaned = term.strip()
+    if not cleaned or " " in cleaned:
+        return set(), set()
+    m = _GREEK_TOKEN_RE.fullmatch(cleaned)
+    if m is not None:
+        prefix, num, greek = m.group(1), m.group(2), m.group(3)
+        abbr = _GREEK_ABBREV[greek.casefold()]
+        gene_like = f"{prefix}{num}{abbr}".casefold()
+        spaced = f"{prefix}-{num} {greek}".casefold()
+        hyphenated = f"{prefix}-{num}{greek}".casefold()
+        joined = f"{prefix}{num}{greek}".casefold()
+        return {gene_like}, {spaced, hyphenated, joined}
+    if "-" in cleaned:
+        parts = cleaned.split("-")
+        if len(parts) == 2 and parts[0].isalpha() and parts[1].isdigit():
+            joined = f"{parts[0]}{parts[1]}".casefold()
+            spaced = f"{parts[0]} {parts[1]}".casefold()
+            return {joined}, {spaced, joined}
+    return set(), set()
 
 
 def _search_tokens(term: str) -> list[str]:
@@ -172,7 +202,8 @@ def _uniprot_attempts(
     any_species = "Removed organism filter. Verify the species."
     any_status = "Removed reviewed-only filter."
     unrestricted = "Removed organism and reviewed-only filters. Verify the species."
-    if re.fullmatch("[A-Za-z0-9]+", term):
+    greek_match = _GREEK_TOKEN_RE.fullmatch(term)
+    if greek_match is None and re.fullmatch("[A-Za-z0-9]+", term):
         expression = f'(gene_exact:{term} OR protein_name:"{term}")'
         yield expression + organism + reviewed, None, False
         yield expression + organism, any_status, False
@@ -181,7 +212,28 @@ def _uniprot_attempts(
             yield expression, unrestricted, False
         return
 
-    phrase = f'protein_name:"{term}"'
+    if greek_match is not None:
+        prefix, num, greek = (
+            greek_match.group(1),
+            greek_match.group(2),
+            greek_match.group(3),
+        )
+        abbr = _GREEK_ABBREV[greek.lower()].upper()
+        gene_like = f"{prefix.upper()}{num}{abbr}"
+        spaced = f"{prefix}-{num} {greek}"
+        phrase = f'(gene_exact:{gene_like} OR protein_name:"{term}" OR protein_name:"{spaced}")'
+    else:
+        parts = term.split("-")
+        if (
+            " " not in term
+            and len(parts) == 2
+            and parts[0].isalpha()
+            and parts[1].isdigit()
+        ):
+            joined = f"{parts[0].upper()}{parts[1]}"
+            phrase = f'(gene_exact:{joined} OR protein_name:"{term}")'
+        else:
+            phrase = f'protein_name:"{term}"'
     broad = f"({' '.join(_expand_query_token(token) for token in tokens)})"
     if organism:
         yield phrase + organism + reviewed, None, False
@@ -259,14 +311,29 @@ def _uniprot_score(
     if prefer_non_human and org_hits == 0 and is_human_organism:
         return None
 
-    primary = term in primary_genes
+    gene_aliases, protein_aliases = _query_alias_forms(term)
+    gene_targets = {term} | gene_aliases
+    protein_targets = {term} | protein_aliases
+    primary = bool(gene_targets & primary_genes)
+    partner_penalty = 0
+    if not primary and patterns and not _PARTNER_QUERY_RE.search(term):
+        matching_proteins = [
+            name
+            for name in proteins
+            if any(pattern.search(name) for pattern in patterns)
+        ]
+        if matching_proteins and all(
+            _PARTNER_PROTEIN_RE.search(name) for name in matching_proteins
+        ):
+            partner_penalty = -60
     score = (
-        100 * (term in synonym_genes and not primary)
-        + 95 * (term in proteins)
+        100 * (bool(gene_targets & synonym_genes) and not primary)
+        + 95 * bool(protein_targets & proteins)
         + 40 * org_hits
         + 30 * (term == full)
         + 10 * hits
         + 5 * combined_hits
+        + partner_penalty
     )
     words = set(term.split())
     extra = sum(word not in words for word in full.split())
@@ -584,7 +651,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
         self, request: ReceptorSearchRequest, kind: str
     ) -> ReceptorSearchResponse:
         key = hashlib.sha256(
-            ("v5:" + kind + request.model_dump_json()).encode()
+            ("v6:" + kind + request.model_dump_json()).encode()
         ).hexdigest()
         path = self.settings.cache_dir / "search_cache" / f"{key}.json"
         timeout = self.settings.receptor_search_timeout_seconds

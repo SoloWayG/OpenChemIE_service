@@ -2284,3 +2284,153 @@ def test_pdbfixer_auto_skips_massive_missing_sidechains_keeps_his(
     assert info["added_missing_heavy_atoms"] == 4
     assert captured_missing == {"count": 1, "his_only": 1}
     assert any("exceed threshold" in w for w in warnings)
+
+
+def test_restore_pdb_bfactors_alignment_clamping_and_alphafold_plddt_filter() -> None:
+    # Build an AlphaFold-like structure with 55 confident core residues (pLDDT 92.5),
+    # 5 disordered loop residues (pLDDT 31.2), an insertion code residue, hydrogens,
+    # and extreme out-of-range B-factors to verify clamping and strict 6-char width.
+    src_lines: list[str] = []
+    zero_lines: list[str] = []
+    serial = 1
+    for resnum in range(1, 56):
+        line_hi = (
+            f"ATOM  {serial:5d}  CA  ALA A{resnum:4d}    "
+            f"{float(resnum):8.3f}{10.0:8.3f}{10.0:8.3f}  1.00 92.50           C  "
+        )
+        src_lines.append(line_hi)
+        zero_lines.append(f"{line_hi[:60]}  0.00{line_hi[66:]}")
+        serial += 1
+        # Hydrogen on the same residue with 0.00 B-factor must be ignored in residue mean
+        h_line = (
+            f"ATOM  {serial:5d}  H   ALA A{resnum:4d}    "
+            f"{float(resnum):8.3f}{11.0:8.3f}{10.0:8.3f}  1.00  0.00           H  "
+        )
+        src_lines.append(h_line)
+        zero_lines.append(h_line)
+        serial += 1
+    for resnum in range(56, 61):
+        line_lo = (
+            f"ATOM  {serial:5d}  CA  GLY A{resnum:4d}    "
+            f"{float(resnum):8.3f}{40.0:8.3f}{40.0:8.3f}  1.00 31.20           C  "
+        )
+        src_lines.append(line_lo)
+        zero_lines.append(f"{line_lo[:60]}  0.00{line_lo[66:]}")
+        serial += 1
+    # Insertion code residue
+    icode_line = (
+        f"ATOM  {serial:5d}  CA  SER A  61A   "
+        f"{61.0:8.3f}{10.0:8.3f}{10.0:8.3f}  1.00 84.75           C  "
+    )
+    src_lines.append(icode_line)
+    zero_lines.append(f"{icode_line[:60]}  0.00{icode_line[66:]}")
+    src_lines.append("END")
+    zero_lines.append("END")
+
+    st = gemmi.read_pdb_string("\n".join(src_lines) + "\n")
+    bfactors = receptor_prep._extract_residue_bfactors(st)
+    assert bfactors[("A", "1", "")] == pytest.approx(92.5)
+    assert bfactors[("A", "56", "")] == pytest.approx(31.2)
+    assert bfactors[("A", "61", "A")] == pytest.approx(84.75)
+
+    # Inject extreme values to verify strict clamping to [-99.99, 999.99] without column shift
+    bfactors[("A", "1", "")] = 1234.5
+    bfactors[("A", "2", "")] = -150.0
+    restored = receptor_prep._restore_pdb_bfactors(
+        "\n".join(zero_lines) + "\n", bfactors
+    )
+
+    restored_atoms = [ln for ln in restored.splitlines() if ln.startswith("ATOM  ")]
+    assert restored_atoms[0][60:66] == "999.99"
+    assert restored_atoms[0][76:78] == " C"
+    assert len(restored_atoms[0]) == len(zero_lines[0])
+    # Residue 2 heavy atom is at index 2 (index 1 is residue 1's H)
+    assert restored_atoms[2][60:66] == "-99.99"
+    assert restored_atoms[2][76:78] == " C"
+    assert len(restored_atoms[2]) == len(zero_lines[2])
+    # Insertion code residue restored cleanly without shifting element column
+    assert restored_atoms[-1][60:66] == " 84.75"
+    assert restored_atoms[-1][76:78] == " C"
+
+    # End-to-end with AlphaFold pLDDT filter: 5 disordered residues (<50) are stripped
+    # (plus residue 2 which was clamped to -99.99), while >=50 confident core residues remain
+    filtered_pdb, did_filter = pockets._filter_alphafold_plddt_pdb(restored)
+    assert did_filter is True
+    kept_resnums = {
+        (ln[21].strip(), ln[22:26].strip(), ln[26].strip())
+        for ln in filtered_pdb.splitlines()
+        if ln.startswith("ATOM  ") and ln[76:78].strip() != "H"
+    }
+    assert ("A", "3", "") in kept_resnums
+    assert ("A", "61", "A") in kept_resnums
+    for low_res in range(56, 61):
+        assert ("A", str(low_res), "") not in kept_resnums
+
+    # Negative: all-zero B-factors return empty dict and leave PDB untouched
+    zero_st = gemmi.read_pdb_string("\n".join(zero_lines) + "\n")
+    assert receptor_prep._extract_residue_bfactors(zero_st) == {}
+    zero_text = "\n".join(zero_lines) + "\n"
+    assert receptor_prep._restore_pdb_bfactors(zero_text, {}) == zero_text
+
+
+@pytest.mark.parametrize("trigger_fallback", [False, True])
+def test_prepare_receptor_restores_bfactors_normal_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger_fallback: bool,
+) -> None:
+    pdb_with_plddt = (
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 88.40           N  \n"
+        "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 88.40           C  \n"
+        "ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 88.40           C  \n"
+        "ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 88.40           O  \n"
+        "END\n"
+    )
+    pdb_zeroed = pdb_with_plddt.replace("88.40", " 0.00")
+    raw_path = tmp_path / "AF-P00533-F1.pdb"
+    raw_path.write_text(pdb_with_plddt, encoding="utf-8")
+
+    def fake_pdbfixer(
+        _clean_pdb: str,
+        _opts: ReceptorPrepOptions,
+        _warnings: list[str],
+        *,
+        add_missing_atoms: bool = True,
+    ) -> tuple[str, dict[str, Any]]:
+        return pdb_zeroed, {
+            "pdbfixer_used": True,
+            "pdbfixer_skipped_missing_atoms": not add_missing_atoms,
+            "added_missing_heavy_atoms": 2 if add_missing_atoms else 0,
+            "rebuilt_missing_atom_residues": [],
+        }
+
+    meeko_calls = 0
+
+    def fake_meeko(
+        _pdb_text: str,
+        _warnings: list[str],
+        *,
+        rebuilt_residue_keys: set[str] | None = None,
+    ) -> tuple[str, list[str]]:
+        nonlocal meeko_calls
+        meeko_calls += 1
+        if trigger_fallback and meeko_calls == 1:
+            raise ReceptorPrepError("clash", error_code="meeko_receptor_failed")
+        return pdb_zeroed, []
+
+    monkeypatch.setattr(receptor_prep, "_run_pdbfixer_on_pdb_string", fake_pdbfixer)
+    monkeypatch.setattr(receptor_prep, "_convert_receptor_with_meeko", fake_meeko)
+
+    raw = RawStructure("AF-P00533-F1", raw_path, "pdb", "hash123", False)
+    out_dir = tmp_path / f"cache_{trigger_fallback}"
+    rec = receptor_prep._prepare_receptor_sync(
+        raw, ReceptorPrepOptions(run_pdbfixer=True), out_dir, "rhash"
+    )
+    clean_text = rec.clean_pdb_path.read_text(encoding="utf-8")
+    atom_lines = [ln for ln in clean_text.splitlines() if ln.startswith("ATOM  ")]
+    assert len(atom_lines) == 4
+    assert all(ln[60:66] == " 88.40" for ln in atom_lines)
+    assert [ln[76:78].strip() for ln in atom_lines] == ["N", "C", "C", "O"]
+    meta = json.loads((out_dir / "meta.json").read_text(encoding="utf-8"))
+    assert meta["schema_version"] == "v8"
+    assert meeko_calls == (2 if trigger_fallback else 1)

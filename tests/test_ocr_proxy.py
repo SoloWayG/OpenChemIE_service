@@ -839,3 +839,108 @@ def test_chemrxnextractor_device_cuda_index_and_tableextractor_empty_page(
     oc = iface_mod.OpenChemIE(device="cuda:1")
     oc.init_pdfparser(ckpt_path="/tmp/fake.pth")
     assert captured_lp_device == ["cuda:1"]
+
+
+def test_convert_image_to_smiles_rejects_blank_invalid_and_low_contrast_hallucinations(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    # Negative 1: solid white image rejected before MolScribe is invoked
+    predict_blank = Mock(side_effect=AssertionError("MolScribe must not run on blank"))
+    monkeypatch.setattr(
+        main,
+        "cv2",
+        Mock(imdecode=Mock(return_value=np.full((64, 64, 3), 255, dtype=np.uint8))),
+    )
+    monkeypatch.setattr(main, "molscribe_model", Mock(predict_image=predict_blank))
+    resp_white = client.post(
+        "/convert_image_to_smiles/",
+        files={"image_file": ("white.png", b"PNGDATA", "image/png")},
+    )
+    assert resp_white.status_code == 200
+    assert resp_white.json()["success"] is False
+    assert resp_white.json()["data"] is None
+    assert resp_white.json()["error"] == "Blank or uniform image"
+    predict_blank.assert_not_called()
+
+    # Negative 1b: empty decoded array rejected before MolScribe is invoked
+    monkeypatch.setattr(
+        main,
+        "cv2",
+        Mock(imdecode=Mock(return_value=np.array([], dtype=np.uint8))),
+    )
+    resp_empty = client.post(
+        "/convert_image_to_smiles/",
+        files={"image_file": ("empty.png", b"PNGDATA", "image/png")},
+    )
+    assert resp_empty.status_code == 200
+    assert resp_empty.json()["success"] is False
+    assert resp_empty.json()["error"] == "Blank or uniform image"
+    predict_blank.assert_not_called()
+
+    # Positive: real non-uniform image calls MolScribe and returns SMILES
+    non_uniform = np.zeros((64, 64, 3), dtype=np.uint8)
+    non_uniform[:32, :, :] = 255
+    predict_ok = Mock(return_value={"smiles": "CCO"})
+    monkeypatch.setattr(main, "cv2", Mock(imdecode=Mock(return_value=non_uniform)))
+    monkeypatch.setattr(main, "molscribe_model", Mock(predict_image=predict_ok))
+    resp_ok = client.post(
+        "/convert_image_to_smiles/",
+        files={"image_file": ("mol.png", b"PNGDATA", "image/png")},
+    )
+    assert resp_ok.status_code == 200
+    assert resp_ok.json()["success"] is True
+    assert resp_ok.json()["data"] == "CCO"
+    predict_ok.assert_called_once()
+
+    # Negative 2: MolScribe "<invalid>" sentinel and empty/whitespace SMILES rejected
+    for bad_smiles in ("<invalid>", "", "   "):
+        monkeypatch.setattr(
+            main,
+            "molscribe_model",
+            Mock(predict_image=Mock(return_value={"smiles": bad_smiles})),
+        )
+        resp_inv = client.post(
+            "/convert_image_to_smiles/",
+            files={"image_file": ("bad.png", b"PNGDATA", "image/png")},
+        )
+        assert resp_inv.status_code == 200
+        assert resp_inv.json()["success"] is False
+        assert resp_inv.json()["data"] is None
+        assert resp_inv.json()["error"] == "No valid molecule detected"
+
+    # Negative 3 + Positive 3: low-contrast image (1.0 <= std < 5.0) validates via RDKit
+    low_contrast = np.full((64, 64, 3), 250, dtype=np.uint8)
+    low_contrast[:32, :, :] = 254  # std == 2.0
+    monkeypatch.setattr(main, "cv2", Mock(imdecode=Mock(return_value=low_contrast)))
+
+    monkeypatch.setattr(
+        main,
+        "molscribe_model",
+        Mock(predict_image=Mock(return_value={"smiles": "NOT_A_VALID_SMILES(("})),
+    )
+    resp_low_bad = client.post(
+        "/convert_image_to_smiles/",
+        files={"image_file": ("faint.png", b"PNGDATA", "image/png")},
+    )
+    assert resp_low_bad.status_code == 200
+    assert resp_low_bad.json()["success"] is False
+    assert "low-contrast" in resp_low_bad.json()["error"]
+
+    # Valid wildcard R-group SMILES on low-contrast image still passes RDKit validation
+    monkeypatch.setattr(
+        main,
+        "molscribe_model",
+        Mock(predict_image=Mock(return_value={"smiles": "*c1ccccc1"})),
+    )
+    resp_low_ok = client.post(
+        "/convert_image_to_smiles/",
+        files={"image_file": ("faint_valid.png", b"PNGDATA", "image/png")},
+    )
+    assert resp_low_ok.status_code == 200
+    assert resp_low_ok.json()["success"] is True
+    assert resp_low_ok.json()["data"] == "*c1ccccc1"

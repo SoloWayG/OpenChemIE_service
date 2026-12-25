@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from app.config import Settings
-from app.errors import InputValidationError, PocketDetectionError
+from app.errors import EngineTimeoutError, InputValidationError, PocketDetectionError
 from app.pocket import compute_grid_points, parse_fpocket_info, resolve_pocket
 from app.receptor_prep import CocrystalLigandInfo, PreparedReceptor
 from app.schemas import PocketSpec
@@ -278,3 +278,46 @@ async def test_alphafold_plddt_filter_and_warnings(
     assert box_xtal is not None
     assert seen_input_lines[-1] == 65
     assert not any("plddt" in w.lower() for w in box_xtal.warnings)
+
+
+@pytest.mark.asyncio
+async def test_resolve_pocket_fpocket_timeout_fallback_and_strict_rejection(
+    tmp_path: Path, tmp_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import pocket as pocket_mod
+
+    rec_apo = _dummy_receptor(tmp_path, with_ligand=False)
+
+    async def _timeout_fpocket(*_args: object, **_kwargs: object) -> None:
+        raise EngineTimeoutError("fpocket timed out after 30.0s")
+
+    monkeypatch.setattr(pocket_mod, "_detect_pocket_fpocket", _timeout_fpocket)
+
+    # Positive: auto + allow_blind_fallback=True falls back cleanly to blind with warning
+    p_auto = await resolve_pocket(
+        rec_apo,
+        PocketSpec(mode="auto", allow_blind_fallback=True),
+        tmp_settings,
+        timeout_seconds=10.0,
+    )
+    assert p_auto.source == "blind"
+    assert any("fpocket timed out" in w.lower() for w in p_auto.warnings)
+    assert any("blind" in w.lower() for w in p_auto.warnings)
+
+    # Negative 1: explicit mode="fpocket" MUST still raise EngineTimeoutError
+    with pytest.raises(EngineTimeoutError, match="fpocket timed out"):
+        await resolve_pocket(
+            rec_apo,
+            PocketSpec(mode="fpocket", allow_blind_fallback=True),
+            tmp_settings,
+            timeout_seconds=10.0,
+        )
+
+    # Negative 2: auto with allow_blind_fallback=False MUST still raise EngineTimeoutError
+    with pytest.raises(EngineTimeoutError, match="fpocket timed out"):
+        await resolve_pocket(
+            rec_apo,
+            PocketSpec(mode="auto", allow_blind_fallback=False),
+            tmp_settings,
+            timeout_seconds=10.0,
+        )

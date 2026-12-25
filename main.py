@@ -646,19 +646,52 @@ async def convert_image_to_smiles(
                 },
             )
 
-        output = await _infer(molscribe_model.predict_image, image_array)
-        smiles = output.get("smiles", "")
+        if isinstance(image_array, np.ndarray) and (
+            image_array.size == 0 or float(image_array.std()) < 1.0
+        ):
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "success": False,
+                    "message": "Image appears blank or uniform; no molecule detected",
+                    "data": None,
+                    "error": "Blank or uniform image",
+                },
+            )
 
-        if not smiles:
+        output = await _infer(molscribe_model.predict_image, image_array)
+        smiles = (
+            (output.get("smiles") or "").strip() if isinstance(output, dict) else ""
+        )
+
+        if not smiles or smiles == "<invalid>":
             return JSONResponse(
                 status_code=200,
                 content={
                     "success": False,
                     "message": "No SMILES string could be extracted from the image",
                     "data": None,
-                    "error": "Could not recognize molecule in image",
+                    "error": "No valid molecule detected",
                 },
             )
+
+        if isinstance(image_array, np.ndarray) and float(image_array.std()) < 5.0:
+            try:
+                from rdkit import Chem
+            except ImportError:
+                Chem = None
+            if Chem is not None:
+                mol = Chem.MolFromSmiles(smiles)
+                if mol is None or mol.GetNumAtoms() == 0:
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "success": False,
+                            "message": "Predicted SMILES failed chemical validation on low-contrast image",
+                            "data": None,
+                            "error": "Predicted SMILES failed chemical validation on low-contrast image",
+                        },
+                    )
 
         return JSONResponse(
             status_code=200,

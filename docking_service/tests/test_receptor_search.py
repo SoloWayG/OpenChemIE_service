@@ -572,7 +572,9 @@ async def test_hyphenated_short_name(tmp_settings):
     assert await _lookup(tmp_settings, "COX-2", [rows]) == (
         "P35354",
         [],
-        ['protein_name:"COX-2" AND organism_id:9606 AND reviewed:true'],
+        [
+            '(gene_exact:COX2 OR protein_name:"COX-2") AND organism_id:9606 AND reviewed:true'
+        ],
     )
 
 
@@ -892,6 +894,77 @@ async def test_hyphenated_greek_protein_query_gsk3beta(tmp_settings):
         tmp_settings, "GSK-3beta", [[], [gsk3a], [], [], [], []]
     )
     assert acc_neg is None
+
+
+async def test_gsk3beta_attempt1_beats_interacting_partners_and_keeps_explicit_partner_query(
+    tmp_settings,
+):
+    from app.receptor_search import _search_tokens, _token_pattern, _uniprot_score
+
+    ninein = _protein("Q8N4C6", "Ninein")
+    ninein["genes"] = [{"geneName": {"value": "NIN"}}]
+    ninein["proteinDescription"]["alternativeNames"] = [
+        {"fullName": {"value": "GSK-3beta-interacting protein"}}
+    ]
+    gskip = _protein("Q9P0R6", "GSK3B-interacting protein")
+    gskip["genes"] = [{"geneName": {"value": "GSKIP"}}]
+    gskip["proteinDescription"]["alternativeNames"] = [
+        {"fullName": {"value": "GSK3beta interaction protein"}}
+    ]
+    gsk3b = _protein("P49841", "Glycogen synthase kinase-3 beta")
+    gsk3b["genes"] = [{"geneName": {"value": "GSK3B"}}]
+    gsk3b["proteinDescription"]["recommendedName"]["shortNames"] = [
+        {"value": "GSK-3 beta"}
+    ]
+
+    # Positive: Attempt 1 expands to gene_exact:GSK3B + spaced alias and ranks GSK3B above Ninein & GSKIP
+    accession, warnings, queries = await _lookup(
+        tmp_settings, "GSK-3beta", [[ninein, gskip, gsk3b]]
+    )
+    assert accession == "P49841" and not warnings
+    assert queries == [
+        (
+            '(gene_exact:GSK3B OR protein_name:"GSK-3beta" OR protein_name:"GSK-3 beta")'
+            " AND organism_id:9606 AND reviewed:true"
+        )
+    ]
+
+    # Partner penalty applies to both Ninein ("interacting protein") and GSKIP ("interaction protein")
+    gsk_patterns = [_token_pattern(t) for t in _search_tokens("GSK-3beta")]
+    gsk3b_no_genes = _protein("P49841", "Glycogen synthase kinase-3 beta")
+    gsk3b_no_genes["proteinDescription"]["recommendedName"]["shortNames"] = [
+        {"value": "GSK-3 beta"}
+    ]
+    score_target = _uniprot_score(gsk3b_no_genes, "gsk-3beta", gsk_patterns, False)
+    score_ninein = _uniprot_score(ninein, "gsk-3beta", gsk_patterns, False)
+    score_gskip = _uniprot_score(gskip, "gsk-3beta", gsk_patterns, False)
+    assert (
+        score_target is not None
+        and score_ninein is not None
+        and score_gskip is not None
+    )
+    assert score_target > score_ninein and score_target > score_gskip
+    assert score_ninein[1] < 0 and score_gskip[1] < 0
+
+    # Negative: explicit partner query must NOT penalize Ninein or GSKIP
+    partner_query = "GSK-3beta interacting protein"
+    partner_patterns = [_token_pattern(t) for t in _search_tokens(partner_query)]
+    score_ninein_explicit = _uniprot_score(
+        ninein, partner_query.casefold(), partner_patterns, False
+    )
+    assert score_ninein_explicit is not None
+    assert score_ninein_explicit[1] > 0
+    acc_partner, _, _ = await _lookup(tmp_settings, partner_query, [[gsk3b, ninein]])
+    assert acc_partner == "Q8N4C6"
+
+    # Positive: hyphenated prefix-num token (CDK-2) expands Attempt 1 with gene_exact:CDK2
+    cdk2 = _protein("P24941", "Cyclin-dependent kinase 2")
+    cdk2["genes"] = [{"geneName": {"value": "CDK2"}}]
+    acc_cdk2, _, q_cdk2 = await _lookup(tmp_settings, "CDK-2", [[cdk2]])
+    assert acc_cdk2 == "P24941"
+    assert q_cdk2 == [
+        '(gene_exact:CDK2 OR protein_name:"CDK-2") AND organism_id:9606 AND reviewed:true'
+    ]
 
 
 async def test_gpcr_crystallization_additive_clr_excluded_from_search_ligands(

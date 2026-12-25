@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -26,7 +27,7 @@ from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
 
-RECEPTOR_CACHE_SCHEMA_VERSION = "v7"
+RECEPTOR_CACHE_SCHEMA_VERSION = "v8"
 _MAX_PEPTIDE_LIGAND_LENGTH = 15
 _MIN_PROTEIN_CHAIN_LENGTH = 20
 _MAX_SKIPPED_BAD_RESIDUES = 10
@@ -617,6 +618,56 @@ def _extract_structure_inventory(
     )
 
 
+def _extract_residue_bfactors(
+    st: gemmi.Structure,
+) -> dict[tuple[str, str, str], float]:
+    """Extract mean heavy-atom B-factor (or AlphaFold pLDDT) per (chain, seqnum, icode)."""
+    if len(st) == 0:
+        return {}
+    residue_bfactors: dict[tuple[str, str, str], float] = {}
+    has_positive = False
+    for chain in st[0]:
+        chain_name = chain.name.strip()
+        for res in chain:
+            vals = [
+                float(a.b_iso)
+                for a in res
+                if not a.element.is_hydrogen and math.isfinite(float(a.b_iso))
+            ]
+            if not vals:
+                continue
+            mean_bf = sum(vals) / len(vals)
+            if mean_bf > 0.0:
+                has_positive = True
+            icode = (res.seqid.icode or "").replace("\x00", "").strip()
+            residue_bfactors[(chain_name, str(res.seqid.num), icode)] = mean_bf
+    if not has_positive:
+        return {}
+    return residue_bfactors
+
+
+def _restore_pdb_bfactors(
+    pdb_text: str,
+    residue_bfactors: dict[tuple[str, str, str], float],
+) -> str:
+    """Restore per-residue B-factors (e.g. AlphaFold pLDDT) in PDB columns 61-66."""
+    if not residue_bfactors:
+        return pdb_text
+    out_lines: list[str] = []
+    for raw_line in pdb_text.splitlines(keepends=True):
+        body = raw_line.rstrip("\r\n")
+        eol = raw_line[len(body) :]
+        if body.startswith(("ATOM  ", "HETATM")) and len(body) >= 66:
+            key = (body[21].strip(), body[22:26].strip(), body[26].strip())
+            bf = residue_bfactors.get(key)
+            if bf is not None and math.isfinite(bf):
+                clamped = max(-99.99, min(999.99, bf))
+                out_lines.append(f"{body[:60]}{clamped:6.2f}{body[66:]}{eol}")
+                continue
+        out_lines.append(raw_line)
+    return "".join(out_lines)
+
+
 def _strip_phospho_excess_hydrogens(pdb_text: str) -> tuple[str, int]:
     """Strip excess phosphate hydrogens and spurious internal H2/H3 on TPO/SEP/PTR."""
     out_lines: list[str] = []
@@ -1093,6 +1144,7 @@ def _prepare_receptor_sync(
         )
         prep_report["chain_mapping"] = orig_to_short
     short_to_orig = {v: k for k, v in orig_to_short.items()}
+    residue_bfactors = _extract_residue_bfactors(clean_st)
     clean_pdb_text = clean_st.make_pdb_string()
 
     attempt_warnings: list[str] = []
@@ -1162,6 +1214,9 @@ def _prepare_receptor_sync(
             "PDBFixer addMissingAtoms likely caused geometry clashes in Meeko. "
             "Receptor preparation succeeded with the hydrogens-only fallback."
         )
+
+    if options.run_pdbfixer and residue_bfactors:
+        fixed_pdb_text = _restore_pdb_bfactors(fixed_pdb_text, residue_bfactors)
 
     warnings.extend(attempt_warnings)
     if short_to_orig:

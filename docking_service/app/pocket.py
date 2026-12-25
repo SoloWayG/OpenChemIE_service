@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .config import Settings
 from .engines.base import run_subprocess_with_cleanup
-from .errors import InputValidationError, PocketDetectionError
+from .errors import EngineTimeoutError, InputValidationError, PocketDetectionError
 from .receptor_prep import CocrystalLigandInfo, PreparedReceptor
 from .schemas import PocketInfo, PocketSpec
 
@@ -394,14 +394,29 @@ async def resolve_pocket(
             )
 
     # 4. fpocket geometric cavity detection (explicit mode or auto tier 2 for apo structures)
+    extra_warnings: list[str] = []
     if effective_mode in ("fpocket", "auto"):
         settings.work_root.mkdir(parents=True, exist_ok=True)
-        fpocket_info = await _detect_pocket_fpocket(
-            receptor,
-            settings,
-            padding=min(spec.padding, 4.0),
-            timeout_seconds=timeout_seconds,
-        )
+        try:
+            fpocket_info = await _detect_pocket_fpocket(
+                receptor,
+                settings,
+                padding=min(spec.padding, 4.0),
+                timeout_seconds=timeout_seconds,
+            )
+        except EngineTimeoutError as exc:
+            if effective_mode == "auto" and spec.allow_blind_fallback:
+                logger.warning(
+                    "fpocket timed out for %s (%s); falling back to blind docking",
+                    receptor.pdb_id,
+                    exc,
+                )
+                extra_warnings.append(
+                    f"fpocket timed out ({exc}); falling back to blind docking."
+                )
+                fpocket_info = None
+            else:
+                raise
         if fpocket_info is not None:
             return fpocket_info
         if effective_mode == "fpocket":
@@ -420,6 +435,7 @@ async def resolve_pocket(
             min_size=min(20.0, settings.max_box_size_angstrom),
             max_size=settings.max_box_size_angstrom,
         )
+        warnings = [*extra_warnings, *warnings]
         warnings.append(
             "Using blind whole-protein docking box (no explicit pocket, co-crystal ligand, or fpocket hit)"
         )
