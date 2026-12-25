@@ -361,10 +361,18 @@ class EngineRouter:
             size = self._settings.gpu_wave_size
             crashes = 0
             reported_fallback = False
+            reported_partial_fallback = False
+            defer_failures = backend == "auto" and caps.cpu_available
             for offset in range(0, len(gpu), size):
                 wave = gpu[offset : offset + size]
                 try:
-                    await self._run_wave(run, wave, work_dir / "gpu_out", gpu=True)
+                    deferred = await self._run_wave(
+                        run,
+                        wave,
+                        work_dir / "gpu_out",
+                        gpu=True,
+                        defer_failures=defer_failures,
+                    )
                     crashes = 0
                 except EngineTimeoutError as exc:
                     run.fail(gpu[offset:], exc)
@@ -390,6 +398,38 @@ class EngineRouter:
                     )
                     if crashes >= 2:
                         break
+                    continue
+
+                if deferred:
+                    if (
+                        backend == "auto"
+                        and caps.cpu_available
+                        and run.deadline - time.monotonic() >= 5.0
+                        and not run.stop_event.is_set()
+                    ):
+                        if not reported_partial_fallback:
+                            reported_partial_fallback = True
+                            reason = (
+                                f"{reason}; " if reason else ""
+                            ) + "gpu_partial_fallback"
+                        await self._run_cpu_waves(
+                            run,
+                            [lig for lig, _ in deferred],
+                            work_dir / "cpu_fallback_out",
+                        )
+                    else:
+                        for lig, outcome in deferred:
+                            run.fail(
+                                [lig],
+                                EngineRuntimeError(
+                                    (outcome.error if outcome else None)
+                                    or "No valid pose",
+                                    error_code=(
+                                        (outcome.error_code if outcome else None)
+                                        or "engine_missing_pose"
+                                    ),
+                                ),
+                            )
 
         try:
             if gpu and cpu:
@@ -505,8 +545,14 @@ class EngineRouter:
                 await _cancel_and_drain([acq, stop])
 
     async def _run_wave(
-        self, run: _Execution, items: list[LigandInputItem], out_dir: Path, *, gpu: bool
-    ) -> None:
+        self,
+        run: _Execution,
+        items: list[LigandInputItem],
+        out_dir: Path,
+        *,
+        gpu: bool,
+        defer_failures: bool = False,
+    ) -> list[tuple[LigandInputItem, EngineLigandResult | None]]:
         sem = self._gpu_sem if gpu else self._cpu_sem
         engine = self.gpu_engine if gpu else self.cpu_engine
         async with self._slot(run, sem, gpu):
@@ -544,20 +590,29 @@ class EngineRouter:
             run.cpu = result
         run.elapsed_ms += result.elapsed_ms
         run.warnings.extend(result.warnings)
+        deferred: list[tuple[LigandInputItem, EngineLigandResult | None]] = []
         for lig in items:
             outcome = result.outcomes.get(lig.index)
-            if outcome is None or (not gpu and outcome.parsed is None):
-                if outcome and outcome.error_code == "engine_timeout":
+            if outcome is None or outcome.parsed is None:
+                if defer_failures:
+                    deferred.append((lig, outcome))
+                elif outcome and outcome.error_code == "engine_timeout":
                     run.fail([lig], EngineTimeoutError(outcome.error or "Vina timeout"))
                 else:
                     run.fail(
                         [lig],
                         EngineRuntimeError(
                             (outcome.error if outcome else None) or "No valid pose",
-                            error_code="engine_missing_pose"
-                            if gpu
-                            else "vina_runtime_error",
+                            error_code=(
+                                (outcome.error_code if outcome else None)
+                                or (
+                                    "engine_missing_pose"
+                                    if gpu
+                                    else "vina_runtime_error"
+                                )
+                            ),
                         ),
                     )
             else:
                 run.record(outcome)
+        return deferred

@@ -26,7 +26,7 @@ def validate_pdb_id(value: str) -> str:
 
 
 def validate_receptor_id(value: str) -> str:
-    if re.fullmatch(r"AF-[A-Z0-9]{6,10}-F[0-9]+", value, re.ASCII | re.I):
+    if re.fullmatch(r"AF-[A-Z0-9]{6,10}-F[0-9]+", value, re.ASCII | re.IGNORECASE):
         return value.upper()
     if not PDB_ID_RE.fullmatch(value):
         raise ValueError("Expected a four-character PDB ID or AF-<accession>-F<number>")
@@ -70,6 +70,18 @@ class PocketSpec(BaseModel):
         cleaned = value.strip().upper()
         if not cleaned or not re.fullmatch(r"[A-Za-z0-9_+-]{1,16}", cleaned):
             raise ValueError(f"Invalid ligand_resname '{value}'")
+        return cleaned
+
+    @field_validator("ligand_chain")
+    @classmethod
+    def _clean_ligand_chain(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9]{1,8}", cleaned):
+            raise ValueError(f"Invalid ligand_chain '{value}'")
         return cleaned
 
     @model_validator(mode="after")

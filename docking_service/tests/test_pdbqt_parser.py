@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import pytest
-
 from app.errors import EngineRuntimeError
 from app.pdbqt_parser import parse_docked_pdbqt, validate_input_ligand_pdbqt
 
@@ -107,3 +106,47 @@ def test_actual_torsions(declared: str, expected: int) -> None:
 def test_strict_models(bad: str) -> None:
     with pytest.raises(EngineRuntimeError):
         parse_docked_pdbqt(bad)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "ATOM      1  C1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 C ",
+        "ATOM      1  O1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 OA",
+        "ATOM      1  N1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 NA",
+        "ATOM      1 CL1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 Cl",
+        "ATOM      1 SI1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 Si",
+        "ATOM      1  C1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 CG0",
+        "ATOM      1  G0  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 G0",
+        # 78-char OpenBabel-style lines with 2-letter type starting at col 77 (index 76)
+        "ATOM      1  O1  UNL     1       1.000   2.000   3.000  1.00  0.00    -0.300OA",
+        "ATOM      1  N1  UNL     1       1.000   2.000   3.000  1.00  0.00    -0.100NA",
+    ],
+)
+def test_validate_input_ligand_pdbqt_accepts_valid_atom_types(line: str) -> None:
+    text = f"ROOT\n{line}\nENDROOT\nTORSDOF 0\n"
+    assert validate_input_ligand_pdbqt(text) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "bad_line",
+    [
+        "ATOM      1  B1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 B ",
+        "ATOM      1  FE  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 Fe",
+        "ATOM      1  X1  UNL     1       1.000   2.000   3.000  1.00  0.00     0.000 XX",
+        # 78-char OpenBabel-style lines with unsupported 2-letter types at col 77 (index 76)
+        # MUST NOT truncate to second char ('N'/'A'/'I'/'S') and bypass validation!
+        "ATOM      1 ZN1  UNL     1       1.000   2.000   3.000  1.00  0.00    +0.500ZN",
+        "ATOM      1 CA1  UNL     1       1.000   2.000   3.000  1.00  0.00    +0.500CA",
+        "ATOM      1 MN1  UNL     1       1.000   2.000   3.000  1.00  0.00    +0.500MN",
+        "ATOM      1 NI1  UNL     1       1.000   2.000   3.000  1.00  0.00    +0.500NI",
+        "ATOM      1 AS1  UNL     1       1.000   2.000   3.000  1.00  0.00    +0.000AS",
+        "ATOM      1  C1  UNL     1       1.000   2.000   3.000",
+    ],
+)
+def test_validate_input_ligand_pdbqt_rejects_unsupported_atom_types(
+    bad_line: str,
+) -> None:
+    text = f"ROOT\n{bad_line}\nENDROOT\nTORSDOF 0\n"
+    with pytest.raises(ValueError, match="Unsupported AutoDock ligand atom type"):
+        validate_input_ligand_pdbqt(text)

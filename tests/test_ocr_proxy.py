@@ -575,3 +575,267 @@ def test_ocr_keeps_event_loop_responsive(
             )
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("route", "field", "filename", "ctype"),
+    [
+        ("extract_reactions_from_pdf", "pdf_file", "empty.pdf", "application/pdf"),
+        ("extract_molecules_from_pdf", "pdf_file", "empty.pdf", "application/pdf"),
+        ("extract_reactions_from_figure", "image", "empty.png", "image/png"),
+        ("extract_molecules_from_figure", "image", "empty.png", "image/png"),
+        ("convert_image_to_smiles", "image_file", "empty.png", "image/png"),
+        ("convert_image_to_smiles", "image", "empty.png", "image/png"),
+    ],
+)
+def test_ocr_rejects_empty_and_oversize_uploads(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    field: str,
+    filename: str,
+    ctype: str,
+) -> None:
+    from unittest.mock import Mock
+
+    imdecode = Mock(side_effect=AssertionError("should not decode invalid upload"))
+    monkeypatch.setattr(main, "cv2", Mock(imdecode=imdecode))
+
+    resp_empty = client.post(f"/{route}/", files={field: (filename, b"", ctype)})
+    assert resp_empty.status_code == 400
+    assert resp_empty.json()["success"] is False
+    imdecode.assert_not_called()
+
+    monkeypatch.setenv("OPENCHEMIE_MAX_UPLOAD_MB", "0.0001")  # ~104 bytes
+    resp_big = client.post(f"/{route}/", files={field: (filename, b"x" * 2048, ctype)})
+    assert resp_big.status_code == 413
+    assert resp_big.json()["success"] is False
+    imdecode.assert_not_called()
+
+
+def test_convert_image_to_smiles_dual_field_and_mime_handling(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(main, "cv2", Mock(imdecode=Mock(return_value=object())))
+    monkeypatch.setattr(
+        main,
+        "molscribe_model",
+        Mock(predict_image=Mock(return_value={"smiles": "CCO"})),
+    )
+
+    # Primary field image_file with image/png
+    r1 = client.post(
+        "/convert_image_to_smiles/",
+        files={"image_file": ("mol.png", b"PNGDATA", "image/png")},
+    )
+    assert r1.status_code == 200 and r1.json()["data"] == "CCO"
+
+    # Legacy alias field image with application/octet-stream
+    r2 = client.post(
+        "/convert_image_to_smiles/",
+        files={"image": ("mol.bin", b"PNGDATA", "application/octet-stream")},
+    )
+    assert r2.status_code == 200 and r2.json()["data"] == "CCO"
+
+    # Rejects obvious non-image MIME types
+    for bad_mime in ("application/pdf", "text/plain"):
+        r_bad = client.post(
+            "/convert_image_to_smiles/",
+            files={"image_file": ("bad.txt", b"hello", bad_mime)},
+        )
+        assert r_bad.status_code == 400
+        assert r_bad.json()["error"] == "File must be an image"
+
+    # Missing both fields -> 422
+    r_missing = client.post("/convert_image_to_smiles/")
+    assert r_missing.status_code == 422
+
+
+def test_pdf_temp_file_cleaned_up_on_write_or_inference_failure(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(main.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(
+        main,
+        "openchemie_model",
+        Mock(
+            extract_reactions_from_figures_in_pdf=Mock(
+                side_effect=RuntimeError("boom")
+            ),
+            extract_molecule_corefs_from_figures_in_pdf=Mock(
+                side_effect=RuntimeError("boom")
+            ),
+        ),
+    )
+    for route in ("extract_reactions_from_pdf", "extract_molecules_from_pdf"):
+        resp = client.post(
+            f"/{route}/",
+            files={"pdf_file": ("doc.pdf", b"%PDF-1.4\nbody", "application/pdf")},
+        )
+        assert resp.status_code == 500
+    assert list(tmp_path.glob("*.pdf")) == []
+
+
+def test_maybe_empty_cuda_cache_handles_indexed_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    entered: list[str] = []
+    emptied: list[int] = []
+
+    @contextmanager
+    def fake_device(dev: str):
+        entered.append(dev)
+        yield
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            device=fake_device,
+            empty_cache=lambda: emptied.append(1),
+        )
+    )
+    monkeypatch.setattr(main, "torch", fake_torch)
+    monkeypatch.setattr(main, "active_device", "cuda:1")
+    main._maybe_empty_cuda_cache()
+    assert entered == ["cuda:1"] and emptied == [1]
+
+    # Without torch.cuda.device attribute (SimpleNamespace mock), still empties safely
+    fake_torch_no_ctx = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            empty_cache=lambda: emptied.append(2),
+        )
+    )
+    monkeypatch.setattr(main, "torch", fake_torch_no_ctx)
+    main._maybe_empty_cuda_cache()
+    assert emptied == [1, 2]
+
+
+def test_chemrxnextractor_device_cuda_index_and_tableextractor_empty_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    import types
+    from unittest.mock import Mock
+
+    # Verify ChemRxnExtractor use_cuda handles cuda, cuda:0, cuda:1 vs cpu
+    captured_use_cuda: list[bool] = []
+    captured_lp_device: list[object] = []
+
+    class _FakeRxnExtractor:
+        def __init__(self, _model_dir: str, use_cuda: bool = False) -> None:
+            captured_use_cuda.append(use_cuda)
+
+    class _FakeTorchDevice:
+        def __init__(self, s: object) -> None:
+            self._s = str(s)
+            self.type = self._s.split(":", 1)[0]
+
+        def __str__(self) -> str:
+            return self._s
+
+    def _fake_auto_layout(_cfg: str, model_path: object = None, device: object = None):
+        captured_lp_device.append(device)
+        return object()
+
+    pdfminer_mod = types.ModuleType("pdfminer")
+    pdfminer_hl = types.SimpleNamespace(extract_pages=lambda *_a, **_kw: iter(()))
+    pdfminer_layout = types.SimpleNamespace(
+        LTTextBox=object, LTTextLineHorizontal=object, LTTextBoxHorizontal=object
+    )
+    pdfminer_mod.high_level = pdfminer_hl  # type: ignore[attr-defined]
+    pdfminer_mod.layout = pdfminer_layout  # type: ignore[attr-defined]
+
+    stub_modules = {
+        "torch": types.SimpleNamespace(
+            device=_FakeTorchDevice,
+            cuda=types.SimpleNamespace(is_available=lambda: True),
+        ),
+        "PyPDF2": types.SimpleNamespace(PdfReader=Mock(), PdfWriter=Mock()),
+        "pdfminer": pdfminer_mod,
+        "pdfminer.high_level": pdfminer_hl,
+        "pdfminer.layout": pdfminer_layout,
+        "pdftotext": types.SimpleNamespace(PDF=Mock()),
+        "chemrxnextractor": types.SimpleNamespace(RxnExtractor=_FakeRxnExtractor),
+        "pdf2image": types.SimpleNamespace(),
+        "PIL": types.ModuleType("PIL"),
+        "PIL.Image": types.SimpleNamespace(),
+        "matplotlib": types.ModuleType("matplotlib"),
+        "matplotlib.pyplot": types.SimpleNamespace(),
+        "layoutparser": types.SimpleNamespace(AutoLayoutModel=_fake_auto_layout),
+        "cv2": types.SimpleNamespace(),
+        "pandas": types.SimpleNamespace(),
+        "huggingface_hub": types.SimpleNamespace(
+            hf_hub_download=Mock(return_value="/ckpt"),
+            snapshot_download=Mock(return_value="/models"),
+        ),
+        "molscribe": types.SimpleNamespace(MolScribe=Mock()),
+        "rxnscribe": types.SimpleNamespace(RxnScribe=Mock(), MolDetect=Mock()),
+        "chemiener": types.SimpleNamespace(ChemNER=Mock()),
+        "IPython": types.ModuleType("IPython"),
+        "openchemie.utils": types.ModuleType("openchemie.utils"),
+    }
+    for name, mod in stub_modules.items():
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setitem(
+        sys.modules,
+        "chemrxnextractor",
+        types.SimpleNamespace(RxnExtractor=_FakeRxnExtractor),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "layoutparser",
+        types.SimpleNamespace(AutoLayoutModel=_fake_auto_layout),
+    )
+
+    def _load_direct(mod_name: str, rel_path: str) -> Any:
+        spec = importlib.util.spec_from_file_location(
+            mod_name, Path(REPO_ROOT) / rel_path
+        )
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    cre_mod = _load_direct("_test_cre", "openchemie/chemrxnextractor.py")
+    for dev in ("cuda", "cuda:0", "cuda:1", "cpu"):
+        cre_mod.ChemRxnExtractor("", None, "/models", dev)
+    assert captured_use_cuda == [True, True, True, False]
+
+    # Verify TableExtractor.get_title_and_footnotes returns safe default when page has 0 layouts
+    te_mod = _load_direct("_test_te", "openchemie/tableextractor.py")
+    monkeypatch.setattr(
+        te_mod.pdfminer.high_level, "extract_pages", lambda *_a, **_kw: iter(())
+    )
+    te_bbox = te_mod.TableExtractor(output_bbox=True)
+    te_bbox.set_pdf_file("dummy.pdf")
+    te_bbox.set_page_num(0)
+    assert te_bbox.get_title_and_footnotes((0, 0, 100, 100)) == (
+        {"text": "", "bbox": [0, 0, 0, 0]},
+        {"text": "", "bbox": [0, 0, 0, 0]},
+    )
+
+    te_plain = te_mod.TableExtractor(output_bbox=False)
+    te_plain.set_pdf_file("dummy.pdf")
+    te_plain.set_page_num(0)
+    assert te_plain.get_title_and_footnotes((0, 0, 100, 100)) == ("", "")
+
+    # Verify OpenChemIE.init_pdfparser passes full str(self.device) (e.g. "cuda:1")
+    import importlib
+
+    iface_mod = importlib.import_module("openchemie.interface")
+    importlib.reload(iface_mod)
+    oc = iface_mod.OpenChemIE(device="cuda:1")
+    oc.init_pdfparser(ckpt_path="/tmp/fake.pth")
+    assert captured_lp_device == ["cuda:1"]

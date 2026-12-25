@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import io
 import json
 import logging
 import os
+import random
 import re
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,10 +26,15 @@ from .singleflight import SingleFlight
 
 logger = logging.getLogger(__name__)
 
-RECEPTOR_CACHE_SCHEMA_VERSION = "v6"
+RECEPTOR_CACHE_SCHEMA_VERSION = "v7"
 _MAX_PEPTIDE_LIGAND_LENGTH = 15
 _MIN_PROTEIN_CHAIN_LENGTH = 20
 _MAX_SKIPPED_BAD_RESIDUES = 10
+_PDBFIXER_RNG_LOCK = threading.Lock()
+_HYDROGEN_REQUIRED_RESNAMES: frozenset[str] = frozenset({"HIS"})
+_MAX_PDBFIXER_REBUILD_RESIDUES = 30
+_MAX_PDBFIXER_REBUILD_ATOMS = 100
+_SPURIOUS_NON_NTERM_HYDROGENS: frozenset[str] = frozenset({"H2", "H3"})
 _MEEKO_BAD_RESIDUE_KEY_RE = re.compile(
     r"corresponding to key\s+([A-Za-z0-9]*:-?\d+[A-Za-z]?)"
 )
@@ -80,82 +88,126 @@ STANDARD_POLYMER_RESIDUES: frozenset[str] = frozenset(
 MEEKO_SUPPORTED_MODIFIED_RESIDUES: frozenset[str] = frozenset({"TPO", "SEP", "PTR"})
 
 # Phosphate hydrogens added by PDBFixer that conflict with Meeko's dianionic pH 7.4 templates
-PHOSPHO_EXCESS_HYDROGENS: frozenset[str] = frozenset({"HOP2", "HOP3"})
+PHOSPHO_EXCESS_HYDROGENS: frozenset[str] = frozenset({"HOP2", "HOP3", "HO2P", "HO3P"})
 
-# Metal / halogen ions supported by Meeko + Vina/Uni-Dock
-SUPPORTED_IONS: frozenset[str] = frozenset(
-    {"MG", "ZN", "CA", "FE", "MN", "CU", "K", "NA", "CL"}
+# Metal / halogen ions supported reliably by Meeko + Vina/Uni-Dock
+SUPPORTED_IONS: frozenset[str] = frozenset({"MG", "ZN", "CA", "FE", "MN", "CL"})
+
+# GPCR / membrane crystallization lipids, detergents, PEGs, sugars, and polyamines
+CRYSTALLIZATION_ADDITIVE_RESNAMES: frozenset[str] = frozenset(
+    {
+        "CLR",
+        "OLC",
+        "OLA",
+        "CHS",
+        "PLM",
+        "MYR",
+        "STE",
+        "BOG",
+        "BNG",
+        "LMT",
+        "DDM",
+        "LMG",
+        "12P",
+        "2PE",
+        "PE4",
+        "PE5",
+        "PE7",
+        "PE8",
+        "P33",
+        "P4G",
+        "15P",
+        "PG0",
+        "PG5",
+        "PG6",
+        "7PE",
+        "C8E",
+        "SIA",
+        "BGC",
+        "D10",
+        "D12",
+        "OCT",
+        "LDA",
+        "C10",
+        "C12",
+        "HEX",
+        "SPD",
+        "SPM",
+    }
 )
 
 # Common waters, crystallization buffers, salts, cryoprotectants (excluded as drug-like co-crystal ligands)
-SOLVENT_AND_BUFFER_RESNAMES: frozenset[str] = frozenset(
-    {
-        "HOH",
-        "WAT",
-        "DOD",
-        "H2O",
-        "SO4",
-        "PO4",
-        "NO3",
-        "CO3",
-        "CL",
-        "BR",
-        "IOD",
-        "NA",
-        "K",
-        "CA",
-        "MG",
-        "ZN",
-        "MN",
-        "FE",
-        "CU",
-        "NI",
-        "CO",
-        "CD",
-        "GOL",
-        "EDO",
-        "PEG",
-        "PGE",
-        "1PE",
-        "P6G",
-        "PG4",
-        "MPD",
-        "DMS",
-        "DMSO",
-        "BME",
-        "DTT",
-        "TRS",
-        "MES",
-        "EPE",
-        "HEP",
-        "ACT",
-        "ACY",
-        "FMT",
-        "CIT",
-        "TAR",
-        "SUC",
-        "GLC",
-        "FUC",
-        "MAN",
-        "GAL",
-        "NAG",
-        "NDG",
-        "BMA",
-        "TRE",
-        "MLA",
-        "IMD",
-        "AZI",
-        "SCN",
-        "EOH",
-        "MOH",
-        "IPA",
-        "ACE",
-        "NME",
-        "NH2",
-        "UNX",
-        "UNL",
-        "MSE",
-    }
+SOLVENT_AND_BUFFER_RESNAMES: frozenset[str] = (
+    frozenset(
+        {
+            "HOH",
+            "WAT",
+            "DOD",
+            "H2O",
+            "SO4",
+            "PO4",
+            "NO3",
+            "CO3",
+            "CL",
+            "BR",
+            "IOD",
+            "NA",
+            "K",
+            "CA",
+            "MG",
+            "ZN",
+            "MN",
+            "FE",
+            "CU",
+            "NI",
+            "CO",
+            "CD",
+            "GOL",
+            "EDO",
+            "PEG",
+            "PGE",
+            "1PE",
+            "P6G",
+            "PG4",
+            "MPD",
+            "DMS",
+            "DMSO",
+            "BME",
+            "DTT",
+            "TRS",
+            "MES",
+            "EPE",
+            "HEP",
+            "ACT",
+            "ACY",
+            "FMT",
+            "CIT",
+            "TAR",
+            "SUC",
+            "GLC",
+            "FUC",
+            "MAN",
+            "GAL",
+            "NAG",
+            "NDG",
+            "BMA",
+            "TRE",
+            "MLA",
+            "IMD",
+            "AZI",
+            "SCN",
+            "EOH",
+            "MOH",
+            "IPA",
+            "ACE",
+            "NME",
+            "NH2",
+            "UNX",
+            "UNL",
+            "MSE",
+        }
+    )
+    | CRYSTALLIZATION_ADDITIVE_RESNAMES
 )
 
 # Catalytic cofactors commonly retained when keep_cofactors=True
@@ -218,24 +270,114 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _is_polymer_residue(
+    res: gemmi.Residue, polymer_res_keys: set[tuple[int, str, str]]
+) -> bool:
+    rname = res.name.strip().upper()
+    rkey = (res.seqid.num, res.seqid.icode, res.name)
+    return rkey in polymer_res_keys or (
+        rname in STANDARD_POLYMER_RESIDUES
+        and res.het_flag != "H"
+        and res.entity_type != gemmi.EntityType.NonPolymer
+    )
+
+
+def _deduplicate_chain_residues(
+    chain: gemmi.Chain,
+    warnings: list[str],
+    polymer_res_keys: set[tuple[int, str, str]] | None = None,
+) -> list[gemmi.Residue]:
+    """Resolve microheterogeneity among residues sharing (is_polymer, seqnum, icode)."""
+    poly_keys = polymer_res_keys or set()
+    groups: dict[tuple[bool, int, str], list[tuple[int, gemmi.Residue]]] = {}
+    order: list[tuple[str, tuple[bool, int, str] | gemmi.Residue]] = []
+
+    for idx, res in enumerate(chain):
+        rname = res.name.strip().upper()
+        if rname in ("HOH", "WAT", "DOD"):
+            order.append(("water", res))
+            continue
+        is_poly = _is_polymer_residue(res, poly_keys)
+        pos_key = (is_poly, res.seqid.num, res.seqid.icode)
+        if pos_key not in groups:
+            groups[pos_key] = []
+            order.append(("group", pos_key))
+        groups[pos_key].append((idx, res))
+
+    def _res_rank(item: tuple[int, gemmi.Residue]) -> tuple[float, int, int]:
+        idx, res = item
+        occs = [float(a.occ) for a in res]
+        mean_occ = sum(occs) / len(occs) if occs else 0.0
+        non_blank = {a.altloc for a in res if a.altloc not in ("\x00", "", " ")}
+        if not non_blank:
+            alt_pref = 2
+        elif "A" in non_blank:
+            alt_pref = 1
+        else:
+            alt_pref = 0
+        return (mean_occ, alt_pref, -idx)
+
+    deduped: list[gemmi.Residue] = []
+    for kind, payload in order:
+        if kind == "water":
+            assert isinstance(payload, gemmi.Residue)
+            deduped.append(payload)
+            continue
+        assert isinstance(payload, tuple)
+        group = groups[payload]
+        if len(group) == 1:
+            deduped.append(group[0][1])
+            continue
+        _, chosen = max(group, key=_res_rank)
+        dropped = [r.name.strip().upper() for _, r in group if r is not chosen]
+        icode_str = chosen.seqid.icode.strip()
+        warnings.append(
+            f"Resolved microheterogeneity at {chain.name}:{chosen.seqid.num}{icode_str}: "
+            f"kept {chosen.name.strip().upper()}, dropped {','.join(dropped)}"
+        )
+        deduped.append(chosen)
+    return deduped
+
+
 def _select_best_altloc_atoms(residue: gemmi.Residue) -> list[gemmi.Atom]:
-    """Deduplicate alternate conformations by keeping '' / 'A' / highest occupancy per atom name."""
+    """Select one coherent alternate conformation per residue, then deduplicate same-name atoms."""
+    alt_occs: dict[str, list[float]] = {}
+    for atom in residue:
+        alt = atom.altloc
+        if alt not in ("\x00", "", " "):
+            alt_occs.setdefault(alt, []).append(float(atom.occ))
+
+    winning_altloc: str | None = None
+    if alt_occs:
+
+        def _alt_rank(alt: str) -> tuple[float, int, int]:
+            occs = alt_occs[alt]
+            mean_occ = sum(occs) / len(occs) if occs else 0.0
+            return (mean_occ, 1 if alt == "A" else 0, -ord(alt))
+
+        winning_altloc = max(alt_occs, key=_alt_rank)
+
+    allowed_alts = {"\x00", "", " "}
+    if winning_altloc is not None:
+        allowed_alts.add(winning_altloc)
+
     by_name: dict[str, list[gemmi.Atom]] = {}
     for atom in residue:
-        by_name.setdefault(atom.name, []).append(atom)
+        if atom.altloc in allowed_alts:
+            by_name.setdefault(atom.name, []).append(atom)
 
     selected: list[gemmi.Atom] = []
     for atoms in by_name.values():
         if len(atoms) == 1:
             chosen = atoms[0]
         else:
-
-            def _rank(a: gemmi.Atom) -> tuple[int, float, int]:
-                alt = a.altloc
-                is_blank = 2 if alt in ("\x00", "", " ") else (1 if alt == "A" else 0)
-                return (is_blank, float(a.occ), -ord(alt) if alt else 0)
-
-            chosen = max(atoms, key=_rank)
+            chosen = max(
+                atoms,
+                key=lambda a: (
+                    float(a.occ),
+                    1 if a.altloc in ("\x00", "", " ") else 0,
+                ),
+            )
         clone = chosen.clone()
         clone.altloc = "\x00"
         selected.append(clone)
@@ -308,14 +450,11 @@ def _extract_structure_inventory(
             unknown = {res.name.strip().upper() for res in polymer} - supported
         peptide_coords: list[tuple[float, float, float]] = []
         new_chain = gemmi.Chain(chain.name)
-        for res in chain:
+        for res in _deduplicate_chain_residues(chain, warnings, polymer_res_keys):
             rname = res.name.strip().upper()
             rkey = (res.seqid.num, res.seqid.icode, res.name)
-            is_polymer = rkey in polymer_res_keys or (
-                rname in STANDARD_POLYMER_RESIDUES
-                and res.het_flag != "H"
-                and res.entity_type != gemmi.EntityType.NonPolymer
-            )
+            seq_str = f"{res.seqid.num}{res.seqid.icode.strip()}"
+            is_polymer = _is_polymer_residue(res, polymer_res_keys)
 
             if rname in ("HOH", "WAT", "DOD"):
                 removed_hetatms.add(rname)
@@ -345,7 +484,6 @@ def _extract_structure_inventory(
                 and rname not in SUPPORTED_IONS
                 and len(heavy_coords) >= 6
             ):
-                seq_str = f"{res.seqid.num}{res.seqid.icode.strip()}"
                 cocrystal_ligands.append(
                     CocrystalLigandInfo(
                         resname=rname,
@@ -365,23 +503,23 @@ def _extract_structure_inventory(
                     and options.keep_modified_residues
                 ):
                     keep = True
-                    kept_modified.append(f"{chain.name}:{rname}:{res.seqid.num}")
+                    kept_modified.append(f"{chain.name}:{rname}:{seq_str}")
                 elif rname == "MSE":
-                    # Kept temporarily so PDBFixer replaces MSE -> MET cleanly
+                    # Converted directly to MET below so run_pdbfixer=False works identically
                     keep = True
                 else:
                     # Unknown modified polymer residue: allow PDBFixer to replace if possible
                     keep = True
                     warnings.append(
-                        f"Non-standard polymer residue {chain.name}:{rname}:{res.seqid.num} retained for repair"
+                        f"Non-standard polymer residue {chain.name}:{rname}:{seq_str} retained for repair"
                     )
             elif rname in SUPPORTED_IONS and options.keep_ions:
                 keep = True
-                kept_ions.append(f"{chain.name}:{rname}:{res.seqid.num}")
+                kept_ions.append(f"{chain.name}:{rname}:{seq_str}")
             elif rname in COMMON_COFACTORS and options.keep_cofactors:
                 # Only keep cofactors when explicitly requested and not replaced by PDBFixer
                 keep = True
-                kept_cofactors.append(f"{chain.name}:{rname}:{res.seqid.num}")
+                kept_cofactors.append(f"{chain.name}:{rname}:{seq_str}")
             else:
                 removed_hetatms.add(rname)
 
@@ -392,11 +530,22 @@ def _extract_structure_inventory(
                 new_res.subchain = res.subchain
                 new_res.entity_type = res.entity_type
                 new_res.het_flag = res.het_flag
-                for a in atoms:
-                    new_res.add_atom(a)
+                if is_polymer and rname == "MSE":
+                    new_res.name = "MET"
+                    new_res.het_flag = "A"
+                    for a in atoms:
+                        if a.name.strip().upper() == "SE" or a.element == gemmi.Element(
+                            "Se"
+                        ):
+                            a.name = "SD"
+                            a.element = gemmi.Element("S")
+                        new_res.add_atom(a)
+                else:
+                    for a in atoms:
+                        new_res.add_atom(a)
                 new_chain.add_residue(new_res)
 
-                res_key_str = f"{chain.name}:{res.seqid.num}{res.seqid.icode.strip()}"
+                res_key_str = f"{chain.name}:{seq_str}"
                 if heavy_coords:
                     residue_coords[res_key_str] = heavy_coords
                     if is_polymer:
@@ -469,21 +618,72 @@ def _extract_structure_inventory(
 
 
 def _strip_phospho_excess_hydrogens(pdb_text: str) -> tuple[str, int]:
-    """Strip HOP2/HOP3 hydrogens on TPO/SEP/PTR so they match Meeko's dianionic pH 7.4 templates."""
+    """Strip excess phosphate hydrogens and spurious internal H2/H3 on TPO/SEP/PTR."""
     out_lines: list[str] = []
     removed = 0
+    current_chain: str | None = None
+    first_res_key: tuple[str, str, str] | None = None
     for line in pdb_text.splitlines():
+        if line.startswith("TER"):
+            current_chain = None
+            first_res_key = None
+            out_lines.append(line)
+            continue
         if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 20:
             atom_name = line[12:16].strip()
             res_name = line[17:20].strip().upper()
-            if (
-                res_name in MEEKO_SUPPORTED_MODIFIED_RESIDUES
-                and atom_name in PHOSPHO_EXCESS_HYDROGENS
+            chain = line[20:22].strip() if len(line) >= 22 else ""
+            seq = line[22:26].strip() if len(line) >= 26 else ""
+            icode = line[26:27].strip() if len(line) >= 27 else ""
+            res_key = (chain, seq, icode)
+            if chain != current_chain:
+                current_chain = chain
+                first_res_key = res_key
+            if res_name in MEEKO_SUPPORTED_MODIFIED_RESIDUES and (
+                atom_name in PHOSPHO_EXCESS_HYDROGENS
+                or (
+                    atom_name in _SPURIOUS_NON_NTERM_HYDROGENS
+                    and first_res_key is not None
+                    and res_key != first_res_key
+                )
             ):
                 removed += 1
                 continue
         out_lines.append(line)
     return "\n".join(out_lines) + "\n", removed
+
+
+@functools.lru_cache(maxsize=1)
+def _meeko_local_template_names() -> frozenset[str]:
+    """Return residue names covered by Meeko's local residue_chem_templates.json."""
+    fallback = (
+        STANDARD_POLYMER_RESIDUES
+        | MEEKO_SUPPORTED_MODIFIED_RESIDUES
+        | SUPPORTED_IONS
+        | {"AMP"}
+    )
+    try:
+        import meeko
+
+        meeko_file = getattr(meeko, "__file__", None)
+        if not meeko_file:
+            return fallback
+        pkg_root = Path(meeko_file).resolve().parent
+        tpl_path = pkg_root / "data" / "residue_chem_templates.json"
+        if not tpl_path.is_file():
+            matches = list(pkg_root.rglob("residue_chem_templates.json"))
+            if not matches:
+                return fallback
+            tpl_path = matches[0]
+        data = json.loads(tpl_path.read_text(encoding="utf-8"))
+        names = frozenset(data.get("residue_templates") or ()) | frozenset(
+            data.get("ambiguous") or ()
+        )
+        if not names:
+            return fallback
+        return names - {"CU"}
+    except Exception:
+        return fallback
 
 
 def _run_pdbfixer_on_pdb_string(
@@ -496,56 +696,112 @@ def _run_pdbfixer_on_pdb_string(
     from openmm.app import PDBFile
     from pdbfixer import PDBFixer
 
-    fixer = PDBFixer(pdbfile=io.StringIO(clean_pdb_text))
-    # Do NOT rebuild long missing loops automatically (can block active site)
-    fixer.missingResidues = {}
+    with _PDBFIXER_RNG_LOCK:
+        fixer = PDBFixer(pdbfile=io.StringIO(clean_pdb_text))
+        # Configure deterministic single-threaded CPU platform when real OpenMM is present
+        try:
+            import openmm
 
-    fixer.findNonstandardResidues()
-    replaced_nonstandard: list[str] = []
-    preserved_nonstandard: list[str] = []
-    filtered_nonstandard = []
-    for residue, replacement in fixer.nonstandardResidues:
-        rname = residue.name.strip().upper()
-        if (
-            rname in MEEKO_SUPPORTED_MODIFIED_RESIDUES
-            and options.keep_modified_residues
-        ):
-            preserved_nonstandard.append(f"{residue.chain.id}:{rname}:{residue.id}")
-        else:
-            filtered_nonstandard.append((residue, replacement))
-            replaced_nonstandard.append(
-                f"{residue.chain.id}:{rname}:{residue.id}->{replacement}"
+            get_platform = getattr(
+                getattr(openmm, "Platform", None), "getPlatformByName", None
             )
-    fixer.nonstandardResidues = filtered_nonstandard
-    if filtered_nonstandard:
-        fixer.replaceNonstandardResidues()
+            if callable(get_platform):
+                plat = None
+                try:
+                    plat = get_platform("CPU")
+                    set_prop = getattr(plat, "setPropertyDefaultValue", None)
+                    if callable(set_prop):
+                        set_prop("Threads", "1")
+                except Exception:
+                    try:
+                        plat = get_platform("Reference")
+                    except Exception:
+                        plat = None
+                if plat is not None:
+                    fixer.platform = plat
+        except Exception:
+            pass
 
-    fixer.findMissingAtoms()
-    # Do NOT synthesize unminimized C-terminal OXT atoms on truncated chains:
-    # PDBFixer places OXT within ~1.8 A of CA (e.g. 8AWG THR A:231), causing false CA-OXT bonds in RDKit/Meeko.
-    fixer.missingTerminals = {}
-    if not add_missing_atoms:
-        fixer.missingAtoms = {}
-    rebuilt_keys = sorted(
-        f"{str(res.chain.id).strip()}:{str(res.id).strip()}"
-        f"{(getattr(res, 'insertionCode', None) or '').strip()}"
-        for res, atoms in fixer.missingAtoms.items()
-        if atoms
-    )
-    missing_atoms_count = sum(len(atoms) for atoms in fixer.missingAtoms.values())
-    if missing_atoms_count > 0:
-        fixer.addMissingAtoms()
+        # Disable live RCSB CCD network calls inside PDBFixer
+        fixer._downloadCCDDefinition = lambda _name: None
 
-    fixer.addMissingHydrogens(pH=options.ph)
+        # Do NOT rebuild long missing loops automatically (can block active site)
+        fixer.missingResidues = {}
 
-    buf = io.StringIO()
-    PDBFile.writeFile(fixer.topology, fixer.positions, buf, keepIds=True)
-    fixed_pdb = buf.getvalue()
+        fixer.findNonstandardResidues()
+        replaced_nonstandard: list[str] = []
+        preserved_nonstandard: list[str] = []
+        filtered_nonstandard = []
+        for residue, replacement in fixer.nonstandardResidues:
+            rname = residue.name.strip().upper()
+            icode = (getattr(residue, "insertionCode", None) or "").strip()
+            if (
+                rname in MEEKO_SUPPORTED_MODIFIED_RESIDUES
+                and options.keep_modified_residues
+            ):
+                preserved_nonstandard.append(
+                    f"{residue.chain.id}:{rname}:{residue.id}{icode}"
+                )
+            else:
+                filtered_nonstandard.append((residue, replacement))
+                replaced_nonstandard.append(
+                    f"{residue.chain.id}:{rname}:{residue.id}{icode}->{replacement}"
+                )
+        fixer.nonstandardResidues = filtered_nonstandard
+        if filtered_nonstandard:
+            fixer.replaceNonstandardResidues()
+
+        fixer.findMissingAtoms()
+        # Do NOT synthesize unminimized C-terminal OXT atoms on truncated chains:
+        # PDBFixer places OXT within ~1.8 A of CA (e.g. 8AWG THR A:231), causing false CA-OXT bonds in RDKit/Meeko.
+        fixer.missingTerminals = {}
+        total_missing_res = len(fixer.missingAtoms)
+        total_missing_atoms = sum(len(atoms) for atoms in fixer.missingAtoms.values())
+        skip_heavy_rebuild = not add_missing_atoms
+        if not skip_heavy_rebuild and (
+            total_missing_res > _MAX_PDBFIXER_REBUILD_RESIDUES
+            or total_missing_atoms > _MAX_PDBFIXER_REBUILD_ATOMS
+        ):
+            skip_heavy_rebuild = True
+            warnings.append(
+                f"Skipped PDBFixer heavy-atom sidechain rebuild ({total_missing_res} residues, "
+                f"{total_missing_atoms} atoms exceed threshold); used fast hydrogens-only mode"
+            )
+        if skip_heavy_rebuild:
+            if options.ph > 6.5:
+                fixer.missingAtoms = {
+                    res: atoms
+                    for res, atoms in fixer.missingAtoms.items()
+                    if isinstance(getattr(res, "name", None), str)
+                    and res.name.strip().upper() in _HYDROGEN_REQUIRED_RESNAMES
+                }
+            else:
+                fixer.missingAtoms = {}
+        rebuilt_keys = sorted(
+            f"{str(res.chain.id).strip()}:{str(res.id).strip()}"
+            f"{(getattr(res, 'insertionCode', None) or '').strip()}"
+            for res, atoms in fixer.missingAtoms.items()
+            if atoms
+        )
+        missing_atoms_count = sum(len(atoms) for atoms in fixer.missingAtoms.values())
+        if missing_atoms_count > 0:
+            random.seed(42)
+            try:
+                fixer.addMissingAtoms(seed=42)
+            except TypeError:
+                fixer.addMissingAtoms()
+
+        random.seed(42)
+        fixer.addMissingHydrogens(pH=options.ph)
+
+        buf = io.StringIO()
+        PDBFile.writeFile(fixer.topology, fixer.positions, buf, keepIds=True)
+        fixed_pdb = buf.getvalue()
 
     fixed_pdb, stripped_h = _strip_phospho_excess_hydrogens(fixed_pdb)
     if stripped_h > 0:
         warnings.append(
-            f"Stripped {stripped_h} protonated phosphate hydrogen(s) (HOP2/HOP3) on TPO/SEP/PTR to match pH {options.ph} dianionic Meeko templates"
+            f"Stripped {stripped_h} excess hydrogen(s) on TPO/SEP/PTR to match pH {options.ph} dianionic Meeko templates"
         )
 
     return fixed_pdb, {
@@ -553,7 +809,7 @@ def _run_pdbfixer_on_pdb_string(
         "replaced_nonstandard": replaced_nonstandard,
         "preserved_nonstandard": preserved_nonstandard,
         "rebuilt_missing_atom_residues": rebuilt_keys,
-        "pdbfixer_skipped_missing_atoms": not add_missing_atoms,
+        "pdbfixer_skipped_missing_atoms": skip_heavy_rebuild,
         "added_missing_heavy_atoms": missing_atoms_count,
         "stripped_phospho_hydrogens": stripped_h,
     }
@@ -569,8 +825,10 @@ def _strip_pdb_residue_keys(
     def removed(line: str) -> bool:
         chain = line[20:22].strip()
         seq = line[22:26].strip()
-        return f"{chain}:{seq}{line[26:27].strip()}" in residue_keys or bool(
-            cofactors and f"{chain}:{line[17:20].strip().upper()}:{seq}" in cofactors
+        icode = line[26:27].strip() if len(line) >= 27 else ""
+        return f"{chain}:{seq}{icode}" in residue_keys or bool(
+            cofactors
+            and f"{chain}:{line[17:20].strip().upper()}:{seq}{icode}" in cofactors
         )
 
     lines = pdb_text.splitlines(keepends=True)
@@ -639,6 +897,7 @@ def _final_coordinates(
 def _extract_bad_residue_key(
     exc_text: str, skipped: set[str], rebuilt: set[str]
 ) -> str | None:
+    exc_text = exc_text.rsplit("During handling of the above exception", 1)[-1]
     match = _MEEKO_BAD_RESIDUE_KEY_RE.search(exc_text)
     if match and match.group(1) not in skipped:
         return match.group(1)
@@ -667,13 +926,44 @@ def _convert_receptor_with_meeko(
 
     skipped_bad_residues: list[str] = []
     current_pdb_text = pdb_text
+
+    # Pre-filter residues without local Meeko CCD templates so Meeko never triggers
+    # live RCSB CCD downloads (chemtempgen.fetch_from_pdb).
+    local_templates = _meeko_local_template_names()
+    untemplated_desc: list[str] = []
+    seen_untemplated: set[tuple[str, str, str]] = set()
+    for line in current_pdb_text.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 26:
+            rname = line[17:20].strip().upper()
+            if rname and rname not in local_templates:
+                chain = line[20:22].strip()
+                seq = line[22:26].strip()
+                icode = line[26:27].strip() if len(line) >= 27 else ""
+                rk = (chain, rname, f"{seq}{icode}")
+                if rk not in seen_untemplated:
+                    seen_untemplated.add(rk)
+                    untemplated_desc.append(f"{chain}:{rname}:{seq}{icode}")
+    if untemplated_desc:
+        current_pdb_text = _strip_pdb_residue_keys(
+            current_pdb_text, set(), cofactors=set(untemplated_desc)
+        )
+        warnings.append(
+            f"Omitted untemplated residue(s) lacking local Meeko templates: {untemplated_desc}"
+        )
+
+    first_exc: Exception | None = None
+    polymer = None
     try:
         polymer = Polymer.from_pdb_string(
             current_pdb_text,
             default_altloc="A",
             allow_bad_res=False,
         )
-    except Exception as first_exc:
+    except Exception as exc:
+        first_exc = exc
+
+    if polymer is None:
+        assert first_exc is not None
         logger.warning(
             "Strict Meeko receptor preparation failed (%s); retrying with allow_bad_res=True",
             first_exc,
@@ -681,9 +971,9 @@ def _convert_receptor_with_meeko(
         warnings.append(
             f"Meeko strict receptor prep failed ({first_exc}); retried with allow_bad_res=True"
         )
-        polymer = None
         last_exc: Exception = first_exc
         for _ in range(_MAX_SKIPPED_BAD_RESIDUES + 1):
+            retry_exc: Exception | None = None
             try:
                 polymer = Polymer.from_pdb_string(
                     current_pdb_text,
@@ -692,43 +982,51 @@ def _convert_receptor_with_meeko(
                     forgive_extra_bonds=True,
                 )
                 break
-            except Exception as retry_exc:
-                last_exc = retry_exc
-                bad_key = _extract_bad_residue_key(
-                    str(retry_exc),
-                    set(skipped_bad_residues),
-                    rebuilt_residue_keys or set(),
-                )
-                if (
-                    bad_key is None
-                    or len(skipped_bad_residues) >= _MAX_SKIPPED_BAD_RESIDUES
-                ):
-                    raise ReceptorPrepError(
-                        f"Meeko receptor preparation failed: {retry_exc}",
-                        error_code="meeko_receptor_failed",
-                    ) from retry_exc
-                next_pdb_text = _strip_pdb_residue_keys(current_pdb_text, {bad_key})
-                if next_pdb_text == current_pdb_text:
-                    raise ReceptorPrepError(
-                        f"Meeko receptor preparation failed: {retry_exc}",
-                        error_code="meeko_receptor_failed",
-                    ) from retry_exc
-                skipped_bad_residues.append(bad_key)
-                current_pdb_text = next_pdb_text
-                logger.warning(
-                    "Meeko failed to build residue %s (%s); stripped residue from PDB and retrying (%d/%d)",
-                    bad_key,
-                    retry_exc,
-                    len(skipped_bad_residues),
-                    _MAX_SKIPPED_BAD_RESIDUES,
-                )
+            except Exception as exc:
+                retry_exc = exc
+            assert retry_exc is not None
+            last_exc = retry_exc
+            bad_key = _extract_bad_residue_key(
+                str(retry_exc),
+                set(skipped_bad_residues),
+                rebuilt_residue_keys or set(),
+            )
+            if (
+                bad_key is None
+                or len(skipped_bad_residues) >= _MAX_SKIPPED_BAD_RESIDUES
+            ):
+                raise ReceptorPrepError(
+                    f"Meeko receptor preparation failed: {retry_exc}",
+                    error_code="meeko_receptor_failed",
+                ) from retry_exc
+            next_pdb_text = _strip_pdb_residue_keys(current_pdb_text, {bad_key})
+            if next_pdb_text == current_pdb_text:
+                raise ReceptorPrepError(
+                    f"Meeko receptor preparation failed: {retry_exc}",
+                    error_code="meeko_receptor_failed",
+                ) from retry_exc
+            skipped_bad_residues.append(bad_key)
+            current_pdb_text = next_pdb_text
+            logger.warning(
+                "Meeko failed to build residue %s (%s); stripped residue from PDB and retrying (%d/%d)",
+                bad_key,
+                retry_exc,
+                len(skipped_bad_residues),
+                _MAX_SKIPPED_BAD_RESIDUES,
+            )
         if polymer is None:
             raise ReceptorPrepError(
                 f"Meeko receptor preparation failed: {last_exc}",
                 error_code="meeko_receptor_failed",
             ) from last_exc
 
-    pdbqt_result = PDBQTWriterLegacy.write_string_from_polymer(polymer)
+    try:
+        pdbqt_result = PDBQTWriterLegacy.write_string_from_polymer(polymer)
+    except Exception as exc:
+        raise ReceptorPrepError(
+            f"Meeko PDBQT export failed: {exc}",
+            error_code="meeko_receptor_failed",
+        ) from exc
     if isinstance(pdbqt_result, tuple):
         pdbqt_text = pdbqt_result[0]
     else:
@@ -785,6 +1083,11 @@ def _prepare_receptor_sync(
     orig_to_short: dict[str, str] = {}
     if any(len(name) > 1 for name in original_names):
         clean_st.shorten_chain_names()
+        if any(len(ch.name) > 1 for ch in clean_st[0]):
+            raise ReceptorPrepError(
+                "Structure contains more than 62 chains; specify receptor_prep.chains to select target chain(s)",
+                error_code="too_many_chains",
+            )
         orig_to_short = dict(
             zip(original_names, (chain.name for chain in clean_st[0]), strict=True)
         )
@@ -807,6 +1110,9 @@ def _prepare_receptor_sync(
             ) from exc
 
     rebuilt_keys = set(fixer_info.get("rebuilt_missing_atom_residues", []))
+    first_meeko_exc: ReceptorPrepError | None = None
+    receptor_pdbqt_text = ""
+    skipped_bad_residues: list[str] = []
     try:
         if rebuilt_keys:
             receptor_pdbqt_text, skipped_bad_residues = _convert_receptor_with_meeko(
@@ -819,21 +1125,37 @@ def _prepare_receptor_sync(
     except ReceptorPrepError as exc:
         if (
             not options.run_pdbfixer
+            or fixer_info.get("pdbfixer_skipped_missing_atoms")
             or fixer_info.get("added_missing_heavy_atoms", 0) <= 0
             or exc.error_code != "meeko_receptor_failed"
         ):
             raise
+        first_meeko_exc = exc
+
+    if first_meeko_exc is not None:
         attempt_warnings = []
         try:
             fixed_pdb_text, fixer_info = _run_pdbfixer_on_pdb_string(
                 clean_pdb_text, options, attempt_warnings, add_missing_atoms=False
             )
-            receptor_pdbqt_text, skipped_bad_residues = _convert_receptor_with_meeko(
-                fixed_pdb_text, attempt_warnings
+            fallback_rebuilt_keys = set(
+                fixer_info.get("rebuilt_missing_atom_residues", [])
             )
+            if fallback_rebuilt_keys:
+                receptor_pdbqt_text, skipped_bad_residues = (
+                    _convert_receptor_with_meeko(
+                        fixed_pdb_text,
+                        attempt_warnings,
+                        rebuilt_residue_keys=fallback_rebuilt_keys,
+                    )
+                )
+            else:
+                receptor_pdbqt_text, skipped_bad_residues = (
+                    _convert_receptor_with_meeko(fixed_pdb_text, attempt_warnings)
+                )
         except Exception as retry_exc:
             raise ReceptorPrepError(
-                f"Meeko failed after PDBFixer rebuild ({exc}) and hydrogens-only fallback ({retry_exc})",
+                f"Meeko failed after PDBFixer rebuild ({first_meeko_exc}) and hydrogens-only fallback ({retry_exc})",
                 error_code="meeko_receptor_failed",
             ) from retry_exc
         warnings.append(
@@ -865,38 +1187,48 @@ def _prepare_receptor_sync(
             f"Skipped {len(skipped_bad_residues)} malformed residue(s) during Meeko receptor prep: {skipped_bad_residues}"
         )
 
-    # Reconcile kept_cofactors against residues actually retained in final receptor PDBQT
-    # (Meeko allow_bad_res=True fallback may drop untemplated cofactors like HEM/FAD/NAD).
-    if prep_report.get("kept_cofactors"):
+    # Reconcile kept_modified_residues, kept_ions, and kept_cofactors against residues
+    # actually retained in final receptor PDBQT.
+    reconcile_specs = (
+        ("kept_modified_residues", "dropped_modified_residues", "Modified residue(s)"),
+        ("kept_ions", "dropped_ions", "Ion(s)"),
+        ("kept_cofactors", "dropped_cofactors", "Cofactor(s)"),
+    )
+    if any(prep_report.get(kept_key) for kept_key, _, _ in reconcile_specs):
         present_res_keys: set[tuple[str, str, str]] = set()
         for line in receptor_pdbqt_text.splitlines():
             if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 26:
                 rname_p = line[17:20].strip().upper()
                 chain_p = line[20:22].strip()
                 seq_p = line[22:26].strip()
-                present_res_keys.add((chain_p, rname_p, seq_p))
-        retained_cof: list[str] = []
-        dropped_cof: list[str] = []
-        for entry in prep_report["kept_cofactors"]:
-            parts = _remap_chain(entry, orig_to_short).split(":")
-            if (
-                len(parts) == 3
-                and (parts[0], parts[1].upper(), parts[2]) in present_res_keys
-            ):
-                retained_cof.append(entry)
-            else:
-                dropped_cof.append(entry)
-        prep_report["kept_cofactors"] = retained_cof
-        if dropped_cof:
-            fixed_pdb_text = _strip_pdb_residue_keys(
-                fixed_pdb_text,
-                set(),
-                cofactors={_remap_chain(key, orig_to_short) for key in dropped_cof},
-            )
-            prep_report["dropped_cofactors"] = dropped_cof
-            warnings.append(
-                f"Cofactor(s) {dropped_cof} lacked Meeko templates and were omitted from receptor PDBQT"
-            )
+                icode_p = line[26:27].strip() if len(line) >= 27 else ""
+                present_res_keys.add((chain_p, rname_p, f"{seq_p}{icode_p}"))
+        for kept_key, dropped_key, label in reconcile_specs:
+            entries = prep_report.get(kept_key)
+            if not entries:
+                continue
+            retained: list[str] = []
+            dropped: list[str] = []
+            for entry in entries:
+                parts = _remap_chain(entry, orig_to_short).split(":")
+                if (
+                    len(parts) == 3
+                    and (parts[0], parts[1].upper(), parts[2]) in present_res_keys
+                ):
+                    retained.append(entry)
+                else:
+                    dropped.append(entry)
+            prep_report[kept_key] = retained
+            if dropped:
+                fixed_pdb_text = _strip_pdb_residue_keys(
+                    fixed_pdb_text,
+                    set(),
+                    cofactors={_remap_chain(key, orig_to_short) for key in dropped},
+                )
+                prep_report[dropped_key] = dropped
+                warnings.append(
+                    f"{label} {dropped} lacked Meeko templates and were omitted from receptor PDBQT"
+                )
 
     residue_coords, protein_coords = _final_coordinates(fixed_pdb_text, short_to_orig)
 

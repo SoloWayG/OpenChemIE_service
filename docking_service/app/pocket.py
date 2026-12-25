@@ -16,8 +16,10 @@ from .schemas import PocketInfo, PocketSpec
 logger = logging.getLogger(__name__)
 
 _POCKET_HEADER_RE = re.compile(r"^\s*Pocket\s+(\d+)\s*:")
-_SCORE_RE = re.compile(r"^\s*Score\s*:\s*([+-]?\d+(?:\.\d+)?)")
-_DRUGGABILITY_RE = re.compile(r"^\s*Druggability\s+Score\s*:\s*([+-]?\d+(?:\.\d+)?)")
+_SCORE_RE = re.compile(r"^\s*Score\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+_DRUGGABILITY_RE = re.compile(
+    r"^\s*Druggability\s+Score\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+)
 
 
 def rounded_box(values: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -116,11 +118,15 @@ def parse_fpocket_info(info_text: str) -> list[tuple[int, float, float]]:
             continue
         m_drug = _DRUGGABILITY_RE.match(line)
         if m_drug:
-            current_drug = float(m_drug.group(1))
+            val = float(m_drug.group(1))
+            if math.isfinite(val):
+                current_drug = val
             continue
         m_score = _SCORE_RE.match(line)
         if m_score:
-            current_score = float(m_score.group(1))
+            val = float(m_score.group(1))
+            if math.isfinite(val):
+                current_score = val
 
     if current_id is not None:
         pockets.append((current_id, current_drug, current_score))
@@ -142,6 +148,49 @@ def _parse_pdb_coords(pdb_path: Path) -> list[tuple[float, float, float]]:
     return coords
 
 
+def _parse_pdb_mean_bfactor(pdb_path: Path) -> float | None:
+    vals: list[float] = []
+    for line in pdb_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 66:
+            try:
+                bf = float(line[60:66])
+            except ValueError:
+                continue
+            if math.isfinite(bf):
+                vals.append(bf)
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def _filter_alphafold_plddt_pdb(
+    pdb_text: str,
+    *,
+    min_plddt: float = 50.0,
+    min_confident_heavy_atoms: int = 50,
+) -> tuple[str, bool]:
+    """Filter out low-confidence AlphaFold atoms (B-factor/pLDDT < 50) when enough confident atoms remain."""
+    confident_heavy = 0
+    filtered_lines: list[str] = []
+    dropped = 0
+    for line in pdb_text.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and len(line) >= 66:
+            try:
+                plddt = float(line[60:66])
+            except ValueError:
+                filtered_lines.append(line)
+                continue
+            if math.isfinite(plddt) and plddt < min_plddt:
+                dropped += 1
+                continue
+            elem = line[76:78].strip().upper() if len(line) >= 78 else ""
+            if elem not in ("H", "D"):
+                confident_heavy += 1
+        filtered_lines.append(line)
+
+    if dropped > 0 and confident_heavy >= min_confident_heavy_atoms:
+        return "\n".join(filtered_lines) + "\n", True
+    return pdb_text, False
+
+
 async def _detect_pocket_fpocket(
     receptor: PreparedReceptor,
     settings: Settings,
@@ -153,13 +202,24 @@ async def _detect_pocket_fpocket(
         logger.warning("fpocket binary '%s' not found on PATH", settings.fpocket_bin)
         return None
 
+    is_alphafold = isinstance(
+        getattr(receptor, "pdb_id", None), str
+    ) and receptor.pdb_id.startswith("AF-")
+
     with tempfile.TemporaryDirectory(
         prefix="fpocket_", dir=str(settings.work_root)
     ) as tmp_dir:
         tmp_path = Path(tmp_dir)
         # Short relative filename avoids fpocket's char out_path[350] buffer / system() quoting bugs
         local_pdb = tmp_path / "rec.pdb"
-        shutil.copy2(receptor.clean_pdb_path, local_pdb)
+        if is_alphafold:
+            raw_pdb = receptor.clean_pdb_path.read_text(
+                encoding="utf-8", errors="replace"
+            )
+            filtered_pdb, _ = _filter_alphafold_plddt_pdb(raw_pdb)
+            local_pdb.write_text(filtered_pdb, encoding="utf-8")
+        else:
+            shutil.copy2(receptor.clean_pdb_path, local_pdb)
 
         res = await run_subprocess_with_cleanup(
             [settings.fpocket_bin, "-f", "rec.pdb"],
@@ -198,6 +258,16 @@ async def _detect_pocket_fpocket(
             min_size=min(20.0, settings.max_box_size_angstrom),
             max_size=min(30.0, settings.max_box_size_angstrom),
         )
+        if score < 0.0:
+            warnings.append(
+                f"Selected fpocket cavity {selected_id} has negative score ({score:.3f}); verify pocket quality"
+            )
+        if is_alphafold:
+            mean_plddt = _parse_pdb_mean_bfactor(pocket_pdb)
+            if mean_plddt is not None and mean_plddt < 70.0:
+                warnings.append(
+                    f"Selected AlphaFold fpocket cavity {selected_id} has low mean pLDDT ({mean_plddt:.1f} < 70.0); binding site confidence is low"
+                )
         grid_pts = compute_grid_points(size, settings.default_spacing)
         return PocketInfo(
             source="fpocket",
@@ -276,7 +346,7 @@ async def resolve_pocket(
         center, size, warnings = _coords_to_box(
             coords,
             padding=spec.padding,
-            min_size=20.0,
+            min_size=min(20.0, settings.max_box_size_angstrom),
             max_size=min(30.0, settings.max_box_size_angstrom),
         )
         if missing:
@@ -303,7 +373,7 @@ async def resolve_pocket(
             center, size, warnings = _coords_to_box(
                 lig.coords,
                 padding=spec.padding,
-                min_size=20.0,
+                min_size=min(20.0, settings.max_box_size_angstrom),
                 max_size=min(30.0, settings.max_box_size_angstrom),
             )
             grid_pts = compute_grid_points(size, settings.default_spacing)
@@ -347,7 +417,7 @@ async def resolve_pocket(
         center, size, warnings = _coords_to_box(
             receptor.protein_coords,
             padding=4.0,
-            min_size=20.0,
+            min_size=min(20.0, settings.max_box_size_angstrom),
             max_size=settings.max_box_size_angstrom,
         )
         warnings.append(

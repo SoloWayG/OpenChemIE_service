@@ -15,6 +15,52 @@ _VINA_RESULT_RE = re.compile(
     re.IGNORECASE,
 )
 
+VALID_AUTODOCK_LIGAND_ATOM_TYPES: frozenset[str] = frozenset(
+    {
+        "C",
+        "A",
+        "N",
+        "NA",
+        "NS",
+        "OA",
+        "OS",
+        "SA",
+        "S",
+        "H",
+        "HD",
+        "HS",
+        "P",
+        "F",
+        "Cl",
+        "Br",
+        "I",
+        "Si",
+        "CG0",
+        "CG1",
+        "CG2",
+        "CG3",
+        "G0",
+        "G1",
+        "G2",
+        "G3",
+        "W",
+    }
+)
+
+
+def _extract_pdbqt_atom_type(line: str) -> str:
+    """Extract AutoDock atom type from a PDBQT ATOM/HETATM record."""
+    if len(line) >= 78:
+        if line[76:77].isalpha() or (
+            line[75:76].isspace() and not line[76:77].isspace()
+        ):
+            return line[76:80].strip()
+        ad_type = line[77:80].strip()
+        if ad_type:
+            return ad_type
+    trailing = line[54:].split()
+    return trailing[-1] if trailing else ""
+
 
 @dataclass(frozen=True)
 class ParsedDockingOutput:
@@ -170,6 +216,7 @@ def validate_input_ligand_pdbqt(
     atom_count = 0
     depth = branch_count = 0
     torsdof: int | None = None
+    bad_atom_types: list[str] = []
 
     for line in pdbqt_text.splitlines():
         stripped = line.strip()
@@ -200,11 +247,19 @@ def validate_input_ligand_pdbqt(
                 raise ValueError(f"Non-numeric coordinates in PDBQT: {line!r}") from exc
             if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
                 raise ValueError("Non-finite coordinates in ligand PDBQT")
+            ad_type = _extract_pdbqt_atom_type(line)
+            if ad_type not in VALID_AUTODOCK_LIGAND_ATOM_TYPES:
+                bad_atom_types.append(ad_type or "<missing>")
 
     if not (has_root and has_endroot):
         raise ValueError("Ligand PDBQT missing ROOT/ENDROOT torsion tree")
     if atom_count == 0:
         raise ValueError("Ligand PDBQT contains zero atoms")
+    if bad_atom_types:
+        unique_bad = sorted(set(bad_atom_types))
+        raise ValueError(
+            f"Unsupported AutoDock ligand atom type(s) in PDBQT: {', '.join(unique_bad)}"
+        )
 
     if depth:
         raise ValueError("Unclosed BRANCH")

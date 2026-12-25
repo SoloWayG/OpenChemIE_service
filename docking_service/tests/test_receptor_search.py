@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-
 from app.config import Settings
 from app.errors import ReceptorFetchError, ReceptorNotFoundError
 from app.main import create_app
@@ -849,3 +848,73 @@ async def test_no_empty_token_query(tmp_settings):
     assert len(queries) == 3 and all(
         q.startswith('protein_name:"---"') for q in queries
     )
+
+
+async def test_http_204_empty_responses_do_not_raise_keyerror(tmp_settings):
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(204)
+
+    service = ReceptorSearchService(tmp_settings, transport=httpx.MockTransport(handle))
+    try:
+        res_text = await service.search(
+            ReceptorSearchRequest(query="nonexistent protein", include_alphafold=False)
+        )
+        assert res_text.candidates == []
+        res_pdb = await service.search(
+            ReceptorSearchRequest(query="1IEP", include_alphafold=False)
+        )
+        assert res_pdb.candidates == []
+    finally:
+        await service.aclose()
+
+
+async def test_hyphenated_greek_protein_query_gsk3beta(tmp_settings):
+    gsk3b = _protein("P49841", "Glycogen synthase kinase-3 beta")
+    gsk3b["genes"] = [{"geneName": {"value": "GSK3B"}}]
+    gsk3b["proteinDescription"]["recommendedName"]["shortNames"] = [
+        {"value": "GSK-3 beta"}
+    ]
+    gsk3a = _protein("P49840", "Glycogen synthase kinase-3 alpha")
+    gsk3a["genes"] = [{"geneName": {"value": "GSK3A"}}]
+    gsk3a["proteinDescription"]["recommendedName"]["shortNames"] = [
+        {"value": "GSK-3 alpha"}
+    ]
+
+    # Positive: broad reviewed hit matches GSK3B and rejects GSK3A
+    accession, warnings, queries = await _lookup(
+        tmp_settings, "GSK-3beta", [[], [gsk3a, gsk3b]]
+    )
+    assert accession == "P49841" and not warnings
+    assert "GSK3B" in queries[1]
+
+    # Negative: only GSK3A returned on broad reviewed attempt -> must NOT match GSK3A
+    acc_neg, _, _ = await _lookup(
+        tmp_settings, "GSK-3beta", [[], [gsk3a], [], [], [], []]
+    )
+    assert acc_neg is None
+
+
+async def test_gpcr_crystallization_additive_clr_excluded_from_search_ligands(
+    tmp_settings: Settings,
+) -> None:
+    row: dict[str, Any] = entry("2RH1")
+    row["nonpolymer_entities"] = [
+        {
+            "nonpolymer_comp": {
+                "chem_comp": {"id": name, "formula_weight": 380},
+                "rcsb_chem_comp_info": {"atom_count_heavy": 25},
+            }
+        }
+        for name in ("CLR", "OLC", "DDM", "CAU")
+    ]
+    service = ReceptorSearchService(
+        tmp_settings,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"data": {"entries": [row]}})
+        ),
+    )
+    try:
+        res = await service.search(ReceptorSearchRequest(query="2RH1"))
+        assert res.candidates[0].cocrystal_ligands == ["CAU"]
+    finally:
+        await service.aclose()

@@ -79,6 +79,21 @@ def _genes(row: dict) -> list[str]:
     ]
 
 
+_GREEK_TOKEN_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9]*?)-?(\d+)(alpha|beta|gamma|delta|epsilon|kappa|sigma)$",
+    re.IGNORECASE,
+)
+_GREEK_ABBREV: dict[str, str] = {
+    "alpha": "a",
+    "beta": "b",
+    "gamma": "g",
+    "delta": "d",
+    "epsilon": "e",
+    "kappa": "k",
+    "sigma": "s",
+}
+
+
 def _search_tokens(term: str) -> list[str]:
     cleaned = re.sub(r'["\\\x00-\x1f():^~*?\[\]{}!+&|/<>]', " ", term)
     return [
@@ -86,6 +101,45 @@ def _search_tokens(term: str) -> list[str]:
         for part in cleaned.split()
         if (token := part.strip("-.,;")) and token not in {"AND", "OR", "NOT"}
     ]
+
+
+def _expand_query_token(token: str) -> str:
+    m = _GREEK_TOKEN_RE.fullmatch(token)
+    if m is not None:
+        prefix, num, greek = m.group(1), m.group(2), m.group(3)
+        abbr = _GREEK_ABBREV[greek.lower()].upper()
+        gene_like = f"{prefix.upper()}{num}{abbr}"
+        spaced = f"{prefix}-{num} {greek}"
+        return f"({token} OR ({spaced}) OR {gene_like})"
+    return token
+
+
+def _token_pattern(token: str) -> re.Pattern[str]:
+    folded = token.casefold()
+    m = _GREEK_TOKEN_RE.fullmatch(folded)
+    if m is not None:
+        prefix, num, greek = m.group(1), m.group(2), m.group(3)
+        abbr = _GREEK_ABBREV[greek]
+        alts = [rf"{re.escape(prefix)}[\s\-]?{re.escape(num)}[\s\-]?(?:{greek}|{abbr})"]
+        if prefix.isalpha() and 2 <= len(prefix) <= 5:
+            acronym = r"\s+".join(rf"{ch}[a-z]+" for ch in prefix)
+            alts.append(rf"{acronym}[\s\-]?{re.escape(num)}[\s\-]?(?:{greek}|{abbr})")
+        return re.compile(rf"(?<!\w)(?:{'|'.join(alts)})(?!\w)")
+    if "-" in folded:
+        parts = [p for p in folded.split("-") if p]
+        if len(parts) >= 2:
+            flex = r"[\s\-]?".join(re.escape(p) for p in parts)
+            alts = [flex]
+            if (
+                len(parts) == 2
+                and parts[0].isalpha()
+                and 2 <= len(parts[0]) <= 5
+                and parts[1].isdigit()
+            ):
+                acronym = r"\s+".join(rf"{ch}[a-z]+" for ch in parts[0])
+                alts.append(rf"{acronym}[\s\-]?{re.escape(parts[1])}")
+            return re.compile(rf"(?<!\w)(?:{'|'.join(alts)})(?!\w)")
+    return re.compile(rf"(?<!\w){re.escape(folded)}(?!\w)")
 
 
 def _effective_organism_id(
@@ -128,7 +182,7 @@ def _uniprot_attempts(
         return
 
     phrase = f'protein_name:"{term}"'
-    broad = f"({' '.join(tokens)})"
+    broad = f"({' '.join(_expand_query_token(token) for token in tokens)})"
     if organism:
         yield phrase + organism + reviewed, None, False
         if tokens:
@@ -361,10 +415,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             return {}
         tokens = _search_tokens(term)
         selected = [token for token in tokens if len(token) >= 2] or tokens
-        patterns = [
-            re.compile(rf"(?<!\w){re.escape(token.casefold())}(?!\w)")
-            for token in selected
-        ]
+        patterns = [_token_pattern(token) for token in selected]
         effective_organism_id, organism_override_warning, prefer_non_human = (
             _effective_organism_id(term, req.organism_id)
         )
@@ -387,7 +438,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
             )
             best = None
             best_score = None
-            for row in data["results"]:
+            for row in data.get("results") or []:
                 score = _uniprot_score(
                     row,
                     term.casefold(),
@@ -477,7 +528,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
                 self.settings.rcsb_graphql_url,
                 json={"query": _GRAPHQL, "variables": {"ids": ids}},
             )
-            for row in data["data"]["entries"] or []:
+            for row in (data.get("data") or {}).get("entries") or []:
                 if row and row["rcsb_id"].upper() in ids:
                     candidates.append(
                         _pdb(
@@ -533,7 +584,7 @@ class ReceptorSearchService(SingleFlight[ReceptorSearchResponse]):
         self, request: ReceptorSearchRequest, kind: str
     ) -> ReceptorSearchResponse:
         key = hashlib.sha256(
-            ("v4:" + kind + request.model_dump_json()).encode()
+            ("v5:" + kind + request.model_dump_json()).encode()
         ).hexdigest()
         path = self.settings.cache_dir / "search_cache" / f"{key}.json"
         timeout = self.settings.receptor_search_timeout_seconds

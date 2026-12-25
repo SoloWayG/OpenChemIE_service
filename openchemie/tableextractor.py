@@ -250,6 +250,9 @@ class TableExtractor(object):
                 return ({'text': title[4], 'bbox': list(title[:4])}, {'text': footnote[4], 'bbox': list(footnote[:4])})
             else:
                 return (title[4], footnote[4])
+        if self.output_bbox:
+            return ({'text': '', 'bbox': [0, 0, 0, 0]}, {'text': '', 'bbox': [0, 0, 0, 0]})
+        return ('', '')
             
     def extract_table_information(self):
         #self.run_model(page_info) # changed

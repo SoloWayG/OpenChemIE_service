@@ -11,7 +11,7 @@ class ChemRxnExtractor(object):
         self.pdf_file = pdf
         self.pages = pn
         self.model_dir = os.path.join(model_dir, "cre_models_v0.1") # directory saving both prod and role models
-        use_cuda = (device == 'cuda')
+        use_cuda = str(device).startswith("cuda")
         self.rxn_extractor = RxnExtractor(self.model_dir, use_cuda=use_cuda)
         self.text_file = "info.txt"
         self.pdf_text = ""

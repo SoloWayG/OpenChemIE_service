@@ -13,11 +13,6 @@ from unittest.mock import AsyncMock, Mock
 import gemmi
 import httpx
 import pytest
-from benchmark_docking import _heavy_atom_rmsd_vs_crystal
-from fastapi import Request
-from pydantic import ValidationError
-from rdkit import Chem
-
 from app import ligand_prep, receptor_prep, service
 from app import pocket as pockets
 from app.config import Settings
@@ -56,6 +51,10 @@ from app.schemas import (
     TimingsMs,
 )
 from app.service import DockingOrchestrator
+from benchmark_docking import _heavy_atom_rmsd_vs_crystal
+from fastapi import Request
+from pydantic import ValidationError
+from rdkit import Chem
 
 
 def _minimal_pdb_bytes() -> bytes:
@@ -1239,7 +1238,11 @@ def test_chain_reconciliation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert rec.prep_report["dropped_cofactors"] == ["BA:HEM:500"]
     assert rec.prep_report["skipped_bad_residues"] == ["BA:1"]
     meta = json.loads((tmp_path / "meta.json").read_bytes())
-    assert meta["schema_version"] == "v6" and set(meta["residue_coords"]) == {
+    assert meta[
+        "schema_version"
+    ] == receptor_prep.RECEPTOR_CACHE_SCHEMA_VERSION and set(
+        meta["residue_coords"]
+    ) == {
         "AA:1",
         "AA:500",
     }
@@ -1504,7 +1507,8 @@ def test_peptide_inventory(length, names, explicit, extract):
         assert report["extracted_peptide_ligands"] == [f"C:{len(names)}res:{unknown}"]
         assert any("co-crystal" in w for w in warnings)
     else:
-        assert [r.name for r in clean[0]["C"]] == names
+        expected_names = ["MET" if n == "MSE" else n for n in names]
+        assert [r.name for r in clean[0]["C"]] == expected_names
         assert not ligs and not report.get("extracted_peptide_ligands")
 
 
@@ -1709,3 +1713,574 @@ async def test_batch_deadlines_and_progress(
         assert updates[-1]["succeeded"] == result.succeeded
     finally:
         await orch.aclose()
+
+
+def test_supported_ions_and_gpcr_additives_and_mse_conversion() -> None:
+    assert receptor_prep.SUPPORTED_IONS == frozenset(
+        {"MG", "ZN", "CA", "FE", "MN", "CL"}
+    )
+    for excluded_ion in ("K", "NA", "CU"):
+        assert excluded_ion not in receptor_prep.SUPPORTED_IONS
+        assert excluded_ion in receptor_prep.SOLVENT_AND_BUFFER_RESNAMES
+
+    # Build minimal PDB with MSE polymer residue, ZN (supported), NA/CU/K (excluded),
+    # GPCR cholesterol CLR (excluded additive), and real drug CAU (co-crystal ligand).
+    pdb_lines = [
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N",
+        "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 20.00           C",
+        "ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 20.00           C",
+        "ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 20.00           O",
+        "HETATM    5  N   MSE A   2       3.300   1.500   0.000  1.00 20.00           N",
+        "HETATM    6  CA  MSE A   2       4.000   2.800   0.000  1.00 20.00           C",
+        "HETATM    7  SE  MSE A   2       5.500   2.800   0.000  1.00 20.00          SE",
+        "HETATM    8 ZN   ZN  A 301      10.000   0.000   0.000  1.00 20.00          ZN",
+        "HETATM    9 NA   NA  A 302      12.000   0.000   0.000  1.00 20.00          NA",
+        "HETATM   10 CU   CU  A 303      14.000   0.000   0.000  1.00 20.00          CU",
+        "HETATM   11  K   K   A 304      16.000   0.000   0.000  1.00 20.00           K",
+    ]
+    # 12-atom cholesterol CLR (must NOT hijack co-crystal pocket!)
+    for i in range(12):
+        pdb_lines.append(
+            f"HETATM {20 + i:4d}  C{i:<2d} CLR A 401      {20.0 + i:7.3f}   0.000   0.000  1.00 20.00           C"
+        )
+    # 8-atom drug CAU (smaller than CLR, must still win!)
+    for i in range(8):
+        pdb_lines.append(
+            f"HETATM {40 + i:4d}  C{i:<2d} CAU A 402      {40.0 + i:7.3f}   0.000   0.000  1.00 20.00           C"
+        )
+    # Free non-polymer MSE should still be dropped
+    pdb_lines.append(
+        "HETATM   60  SE  MSE B 900      80.000   0.000   0.000  1.00 20.00          SE"
+    )
+    pdb_lines.append("END")
+    st = gemmi.read_pdb_string("\n".join(pdb_lines))
+    st[0]["A"][1].entity_type = gemmi.EntityType.Polymer
+
+    clean, ligs, _, _, report, _ = _extract_structure_inventory(
+        st, ReceptorPrepOptions(run_pdbfixer=False)
+    )
+    assert [lig.resname for lig in ligs] == ["CAU"]
+    assert report["kept_ions"] == ["A:ZN:301"]
+    assert {"NA", "CU", "K", "CLR"}.issubset(set(report["removed_hetatms"]))
+
+    met_res = clean[0]["A"][1]
+    assert met_res.name == "MET"
+    assert met_res.het_flag == "A"
+    sd_atom = next(a for a in met_res if a.name.strip() == "SD")
+    assert sd_atom.element == gemmi.Element("S")
+    assert "MSE" not in clean.make_pdb_string()
+
+
+def test_microheterogeneity_and_coherent_altloc_selection() -> None:
+    st = gemmi.Structure()
+    model = gemmi.Model("1")
+    chain = gemmi.Chain("A")
+
+    # Position 1: microheterogeneity ALA (occ 0.3, alt A) vs VAL (occ 0.7, alt B) -> VAL wins
+    res_ala = gemmi.Residue()
+    res_ala.name = "ALA"
+    res_ala.seqid = gemmi.SeqId(1, " ")
+    res_ala.entity_type = gemmi.EntityType.Polymer
+    a1 = gemmi.Atom()
+    a1.name, a1.element, a1.altloc, a1.occ = "CA", gemmi.Element("C"), "A", 0.3
+    a1.pos = gemmi.Position(0, 0, 0)
+    res_ala.add_atom(a1)
+    chain.add_residue(res_ala)
+
+    res_val = gemmi.Residue()
+    res_val.name = "VAL"
+    res_val.seqid = gemmi.SeqId(1, " ")
+    res_val.entity_type = gemmi.EntityType.Polymer
+    a2 = gemmi.Atom()
+    a2.name, a2.element, a2.altloc, a2.occ = "CA", gemmi.Element("C"), "B", 0.7
+    a2.pos = gemmi.Position(1, 0, 0)
+    res_val.add_atom(a2)
+    chain.add_residue(res_val)
+
+    # Position 2: coherent per-residue altloc: B has higher mean occ (0.7 vs 0.3) even though
+    # one atom CB has higher individual occ in A (0.55 vs 0.50); entire conformer B must win!
+    res_arg = gemmi.Residue()
+    res_arg.name = "ARG"
+    res_arg.seqid = gemmi.SeqId(2, " ")
+    res_arg.entity_type = gemmi.EntityType.Polymer
+    for name, alt, occ, x in [
+        ("CA", "\x00", 1.0, 2.0),
+        ("CB", "A", 0.55, 10.0),
+        ("CG", "A", 0.15, 11.0),
+        ("CD", "A", 0.20, 12.0),
+        ("CB", "B", 0.50, 20.0),
+        ("CG", "B", 0.80, 21.0),
+        ("CD", "B", 0.80, 22.0),
+    ]:
+        atom = gemmi.Atom()
+        atom.name, atom.element, atom.altloc, atom.occ = (
+            name,
+            gemmi.Element("C"),
+            alt,
+            occ,
+        )
+        atom.pos = gemmi.Position(x, 0, 0)
+        res_arg.add_atom(atom)
+    chain.add_residue(res_arg)
+
+    model.add_chain(chain)
+    st.add_model(model)
+
+    clean, _, _, _, _, warnings = _extract_structure_inventory(
+        st, ReceptorPrepOptions()
+    )
+    assert [r.name for r in clean[0]["A"]] == ["VAL", "ARG"]
+    assert any("microheterogeneity" in w.lower() for w in warnings)
+
+    arg_atoms = {a.name: (a.pos.x, a.altloc) for a in clean[0]["A"][1]}
+    assert arg_atoms == {
+        "CA": (2.0, "\x00"),
+        "CB": (20.0, "\x00"),
+        "CG": (21.0, "\x00"),
+        "CD": (22.0, "\x00"),
+    }
+
+
+def test_strip_phospho_excess_and_spurious_internal_h2_h3() -> None:
+    pdb = (
+        "ATOM      1  N   PTR A   1       0.000   0.000   0.000  1.00 20.00           N\n"
+        "ATOM      2  H2  PTR A   1       0.500   0.000   0.000  1.00 20.00           H\n"
+        "ATOM      3 HO2P PTR A   1       1.000   0.000   0.000  1.00 20.00           H\n"
+        "ATOM      4  N   PTR A 216       2.000   0.000   0.000  1.00 20.00           N\n"
+        "ATOM      5  H2  PTR A 216       2.500   0.000   0.000  1.00 20.00           H\n"
+        "ATOM      6  H3  PTR A 216       2.600   0.000   0.000  1.00 20.00           H\n"
+        "ATOM      7 HO3P PTR A 216       3.000   0.000   0.000  1.00 20.00           H\n"
+        "ATOM      8 HOP2 TPO A 217       4.000   0.000   0.000  1.00 20.00           H\n"
+        "TER\nEND\n"
+    )
+    cleaned, removed = receptor_prep._strip_phospho_excess_hydrogens(pdb)
+    # N-terminal PTR A 1 keeps H2, loses HO2P; internal PTR A 216 loses H2, H3, HO3P; TPO A 217 loses HOP2.
+    assert removed == 5
+    assert "H2  PTR A   1" in cleaned
+    assert "HO2P" not in cleaned and "HO3P" not in cleaned and "HOP2" not in cleaned
+    assert "H2  PTR A 216" not in cleaned and "H3  PTR A 216" not in cleaned
+
+
+def test_pdbfixer_his_fallback_ccd_disabled_and_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    his = Mock(id="11", insertionCode=" ")
+    his.name = "HIS"
+    his.chain.id = "A"
+    lys = Mock(id="12", insertionCode=" ")
+    lys.name = "LYS"
+    lys.chain.id = "A"
+
+    seen_ccd_result: list[object] = []
+
+    def make_fixer(*_args: object, **_kwargs: object) -> Mock:
+        f = Mock(nonstandardResidues=[])
+        f.missingAtoms = {his: ["ND1", "CE1"], lys: ["NZ"]}
+        f._downloadCCDDefinition = Mock(side_effect=AssertionError("network call!"))
+
+        def add_h(*, pH: float) -> None:
+            # Verify _downloadCCDDefinition was replaced with no-op BEFORE addMissingHydrogens
+            seen_ccd_result.append(f._downloadCCDDefinition("PTR"))
+
+        f.addMissingHydrogens.side_effect = add_h
+        return f
+
+    plat = Mock()
+    fake_openmm = Mock()
+    fake_openmm.Platform.getPlatformByName.return_value = plat
+    monkeypatch.setitem(sys.modules, "openmm", fake_openmm)
+    monkeypatch.setitem(sys.modules, "openmm.app", Mock())
+    monkeypatch.setitem(sys.modules, "pdbfixer", Mock(PDBFixer=make_fixer))
+
+    # Positive: ph=7.4 (> 6.5) hydrogens-only fallback retains ONLY HIS
+    _, info_hi = receptor_prep._run_pdbfixer_on_pdb_string(
+        "", ReceptorPrepOptions(ph=7.4), [], add_missing_atoms=False
+    )
+    assert info_hi["rebuilt_missing_atom_residues"] == ["A:11"]
+    assert info_hi["added_missing_heavy_atoms"] == 2
+    assert seen_ccd_result == [None]
+    plat.setPropertyDefaultValue.assert_called_with("Threads", "1")
+
+    # Negative: ph=6.5 (<= 6.5) hydrogens-only fallback clears HIS as well
+    _, info_lo = receptor_prep._run_pdbfixer_on_pdb_string(
+        "", ReceptorPrepOptions(ph=6.5), [], add_missing_atoms=False
+    )
+    assert info_lo["rebuilt_missing_atom_residues"] == []
+    assert info_lo["added_missing_heavy_atoms"] == 0
+
+
+def test_meeko_writer_error_chained_traceback_and_template_prefilter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    # 1. Chained traceback isolation in _extract_bad_residue_key
+    chained = (
+        "RuntimeError: unable to build rdkit mol for residue LYS corresponding to key A:10\n"
+        "During handling of the above exception, another exception occurred:\n"
+        "RuntimeError: unable to build rdkit mol for residue HIS corresponding to key B:42"
+    )
+    assert receptor_prep._extract_bad_residue_key(chained, set(), set()) == "B:42"
+
+    # 2. _meeko_local_template_names reads residue_templates | ambiguous minus CU
+    tpl_dir = tmp_path / "fake_meeko" / "data"
+    tpl_dir.mkdir(parents=True)
+    (tpl_dir / "residue_chem_templates.json").write_text(
+        json.dumps(
+            {
+                "residue_templates": {"ALA": {}, "CU": {}, "PTR": {}},
+                "ambiguous": {"HIS": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fake_meeko_pkg = types.SimpleNamespace(
+        __file__=str(tmp_path / "fake_meeko" / "__init__.py")
+    )
+    monkeypatch.setitem(sys.modules, "meeko", fake_meeko_pkg)
+    receptor_prep._meeko_local_template_names.cache_clear()
+    try:
+        names = receptor_prep._meeko_local_template_names()
+        assert {"ALA", "PTR", "HIS"}.issubset(names)
+        assert "CU" not in names
+
+        # 3. Pre-filter strips untemplated HEM/CU before Polymer.from_pdb_string AND active exc is cleared
+        exc_states: list[object] = []
+        seen_pdbs: list[str] = []
+
+        class _Polymer:
+            @staticmethod
+            def from_pdb_string(pdb_string: str, **kwargs: object) -> object:
+                exc_states.append(sys.exc_info()[1])
+                seen_pdbs.append(pdb_string)
+                if not kwargs.get("allow_bad_res"):
+                    raise RuntimeError("strict fail")
+                return object()
+
+        class _BadWriter:
+            @staticmethod
+            def write_string_from_polymer(_polymer: object) -> str:
+                raise ValueError("atom_type is None")
+
+        fake_meeko_pkg.Polymer = _Polymer
+        fake_meeko_pkg.PDBQTWriterLegacy = _BadWriter
+
+        pdb = (
+            _minimal_pdb_bytes().decode().replace("TER\n", "")
+            # Untemplated HEM sharing seqnum A:1 with polymer ALA A:1 must NOT delete ALA A:1!
+            + "HETATM    5  FE  HEM A   1       5.000   5.000   5.000  1.00 20.00          FE\n"
+            + "HETATM    6  CU  CU  A 501       6.000   6.000   6.000  1.00 20.00          CU\n"
+            + "END\n"
+        )
+        warnings: list[str] = []
+        with pytest.raises(ReceptorPrepError) as exc_info:
+            receptor_prep._convert_receptor_with_meeko(pdb, warnings)
+        assert exc_info.value.error_code == "meeko_receptor_failed"
+        assert "Meeko PDBQT export failed" in str(exc_info.value)
+        assert exc_states == [None, None]
+        assert all("HEM" not in p and "CU" not in p for p in seen_pdbs)
+        assert all("ALA A   1" in p for p in seen_pdbs)
+        assert any("untemplated" in w.lower() for w in warnings)
+    finally:
+        receptor_prep._meeko_local_template_names.cache_clear()
+
+
+def test_too_many_chains_guard_raises_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    st = gemmi.Structure()
+    model = gemmi.Model("1")
+    for idx in range(65):
+        ch = gemmi.Chain(f"C{idx:02d}")
+        res = gemmi.Residue()
+        res.name = "ALA"
+        res.seqid = gemmi.SeqId(1, " ")
+        res.entity_type = gemmi.EntityType.Polymer
+        a = gemmi.Atom()
+        a.name, a.element, a.pos = "CA", gemmi.Element("C"), gemmi.Position(idx, 0, 0)
+        res.add_atom(a)
+        ch.add_residue(res)
+        model.add_chain(ch)
+    st.add_model(model)
+    path = tmp_path / "many.cif"
+    st.make_mmcif_document().write_file(str(path))
+    raw = RawStructure("1BIG", path, "cif", "sha", False)
+    with pytest.raises(ReceptorPrepError) as exc:
+        receptor_prep._prepare_receptor_sync(
+            raw, ReceptorPrepOptions(run_pdbfixer=False), tmp_path, "key"
+        )
+    assert exc.value.error_code == "too_many_chains"
+
+
+def test_boron_rejected_and_metal_salt_and_organic_counterions_stripped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert 5 not in ligand_prep.ALLOWED_LIGAND_ATOMIC_NUMS
+    assert ligand_prep.LIGAND_CACHE_SCHEMA_VERSION == "v4"
+
+    # Negative: Bortezomib (contains Boron) rejected immediately
+    with pytest.raises(LigandPrepError) as exc:
+        prepare_ligand_sync("CC(C)C[C@H](NC(=O)[C@H](Cc1ccccc1)NC(=O)c1cnccn1)B(O)O")
+    assert exc.value.error_code == "unsupported_ligand_element"
+    assert exc.value.details.get("unsupported_elements") == ["B"]
+
+    # Negative: transition-metal organometallic drugs MUST NOT lose Pt/Au via MetalDisconnector!
+    for organometallic_smi, expected_metal in (
+        ("O=C1O[Pt](N)(N)OC(=O)C12CCC2", "Pt"),  # carboplatin
+        ("O=C1O[Pt]2(OC1=O)NC1CCCCC1N2", "Pt"),  # oxaliplatin
+        ("N[Pt](N)(Cl)Cl", "Pt"),  # cisplatin
+        (
+            "CC(=O)OC1C(OC(C)=O)C(OC(C)=O)C(COC(C)=O)OC1S[Au]P(CC)(CC)CC",
+            "Au",
+        ),  # auranofin
+    ):
+        with pytest.raises(LigandPrepError) as metal_exc:
+            prepare_ligand_sync(organometallic_smi)
+        assert metal_exc.value.error_code == "unsupported_ligand_element"
+        assert expected_metal in metal_exc.value.details.get("unsupported_elements", [])
+
+    # Positive: covalent alkali/alkaline-earth salts & pharmaceutical organic counterions
+    captured: list[tuple[str, list[str]]] = []
+
+    def fake_prepare_canonical(
+        raw_smiles: str,
+        canonical_smiles: str,
+        seed: int,
+        input_warnings: list[str],
+        cache_file: Path | None,
+    ) -> ligand_prep.PreparedLigand:
+        captured.append((canonical_smiles, list(input_warnings)))
+        return ligand_prep.PreparedLigand(
+            raw_smiles, canonical_smiles, "ROOT\nENDROOT\n", 1, 0, False, input_warnings
+        )
+
+    monkeypatch.setattr(ligand_prep, "_prepare_canonical", fake_prepare_canonical)
+
+    # Covalent Na, K, Ca, and thiolate alkali/alkaline-earth salts disconnected & stripped
+    res_na = prepare_ligand_sync("CC(=O)O[Na]")
+    assert res_na.canonical_smiles == "CC(=O)[O-]"
+    assert any("disconnected fragments" in w for w in res_na.warnings)
+
+    res_k = prepare_ligand_sync("O=C(O[K])c1ccccc1")
+    assert res_k.canonical_smiles == "O=C([O-])c1ccccc1"
+
+    res_ca = prepare_ligand_sync("CC(=O)O[Ca]OC(=O)C")
+    assert res_ca.canonical_smiles == "CC(=O)[O-]"
+
+    res_thiol = prepare_ligand_sync("CCS[Na]")
+    assert res_thiol.canonical_smiles == "CC[S-]"
+
+    # Small amine + heavier citrate counterion -> retains amine, strips citrate!
+    res_cit = prepare_ligand_sync("CN1CCN(C)CC1.OC(=O)CC(O)(CC(=O)O)C(=O)O")
+    assert res_cit.canonical_smiles == "CN1CCN(C)CC1"
+    assert any("disconnected fragments" in w for w in res_cit.warnings)
+
+    # Small ethanol + heavier tosylate counterion -> retains ethanol, strips tosylate!
+    res_tos = prepare_ligand_sync("CCO.Cc1ccc(S(=O)(=O)O)cc1")
+    assert res_tos.canonical_smiles == "CCO"
+
+    # Negative: pure citric acid alone is preserved (dontRemoveEverything=True)
+    res_pure_cit = prepare_ligand_sync("OC(=O)CC(O)(CC(=O)O)C(=O)O")
+    assert res_pure_cit.canonical_smiles == "O=C(O)CC(O)(CC(=O)O)C(=O)O"
+
+
+@pytest.mark.asyncio
+async def test_steric_clash_positive_affinity_warning(
+    tmp_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orch = DockingOrchestrator(tmp_settings)
+    path = tmp_path / "rec.pdb"
+    path.write_bytes(_minimal_pdb_bytes())
+    rec = PreparedReceptor("1IEP", "key", path, path, [], {}, [], {}, False)
+    monkeypatch.setattr(orch.provider, "fetch_structure", AsyncMock())
+    monkeypatch.setattr(orch.receptor_cache, "prepare", AsyncMock(return_value=rec))
+    monkeypatch.setattr(
+        orch,
+        "_prepare_single_ligand_async",
+        AsyncMock(
+            return_value=ligand_prep.PreparedLigand("C", "C", "text", 1, 0, False)
+        ),
+    )
+    pos_pose = _POSE.replace("-8 0 0", "+5.4 0 0")
+    neg_pose = _POSE
+    pocket = PocketSpec(mode="explicit_box", center=(0.0,) * 3, size=(20.0,) * 3)
+    try:
+        # Single positive affinity -> emits steric clash warning
+        batch_pos = base.EngineBatchResult(
+            "vina",
+            "1",
+            None,
+            None,
+            {0: base.EngineLigandResult(0, "lig_000000", parse_docked_pdbqt(pos_pose))},
+        )
+        monkeypatch.setattr(
+            orch.router,
+            "execute",
+            AsyncMock(return_value=RoutedDockingResult(batch_pos, None, 0.0)),
+        )
+        single = await orch.dock_single(
+            DockingRequest(
+                pdb_id="1IEP", smiles="C", pocket=pocket, include_visualization=False
+            )
+        )
+        assert any("steric clash" in w.lower() for w in single.metadata.warnings)
+
+        # Batch with 1/2 positive -> summarizes count
+        batch_mix = base.EngineBatchResult(
+            "vina",
+            "1",
+            None,
+            None,
+            {
+                0: base.EngineLigandResult(
+                    0, "lig_000000", parse_docked_pdbqt(pos_pose)
+                ),
+                1: base.EngineLigandResult(
+                    1, "lig_000001", parse_docked_pdbqt(neg_pose)
+                ),
+            },
+        )
+        monkeypatch.setattr(
+            orch.router,
+            "execute",
+            AsyncMock(return_value=RoutedDockingResult(batch_mix, None, 0.0)),
+        )
+        batch_res = await orch.dock_batch(
+            BatchDockingRequest(pdb_id="1IEP", smiles_list=["C", "CC"], pocket=pocket)
+        )
+        assert any(
+            "1/2" in w and "steric clash" in w.lower()
+            for w in batch_res.metadata.warnings
+        )
+
+        # Negative check: all negative affinity -> no steric clash warning
+        batch_neg = base.EngineBatchResult(
+            "vina",
+            "1",
+            None,
+            None,
+            {0: base.EngineLigandResult(0, "lig_000000", parse_docked_pdbqt(neg_pose))},
+        )
+        monkeypatch.setattr(
+            orch.router,
+            "execute",
+            AsyncMock(return_value=RoutedDockingResult(batch_neg, None, 0.0)),
+        )
+        ok_single = await orch.dock_single(
+            DockingRequest(
+                pdb_id="1IEP", smiles="C", pocket=pocket, include_visualization=False
+            )
+        )
+        assert not any("steric clash" in w.lower() for w in ok_single.metadata.warnings)
+    finally:
+        await orch.aclose()
+
+
+def test_polymer_and_cocrystal_ligand_sharing_seqnum_both_preserved() -> None:
+    pdb_lines = [
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N",
+        "ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 20.00           C",
+        "ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 20.00           C",
+        "ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 20.00           O",
+    ]
+    # Co-crystal drug DRG sharing exact (chain="A", seqnum=1, icode=" ") with polymer ALA A:1
+    for i in range(8):
+        pdb_lines.append(
+            f"HETATM {10 + i:4d}  C{i:<2d} DRG A   1      {20.0 + i:7.3f}   0.000   0.000  1.00 20.00           C"
+        )
+    pdb_lines.append("END")
+    st = gemmi.read_pdb_string("\n".join(pdb_lines))
+
+    clean, ligs, _, protein, _, warnings = _extract_structure_inventory(
+        st, ReceptorPrepOptions(run_pdbfixer=False)
+    )
+    assert [r.name for r in clean[0]["A"]] == ["ALA"]
+    assert len(protein) == 4
+    assert [lig.resname for lig in ligs] == ["DRG"]
+    assert not any("microheterogeneity" in w.lower() for w in warnings)
+
+
+def test_pdbfixer_auto_skips_massive_missing_sidechains_keeps_his(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from dataclasses import dataclass
+    from types import ModuleType
+
+    captured_missing: dict[str, int] = {}
+
+    @dataclass(frozen=True)
+    class FakeChain:
+        id: str
+
+    @dataclass(frozen=True)
+    class FakeResidue:
+        name: str
+        chain: FakeChain
+        id: str
+        insertionCode: str = ""
+
+    class FakeFixer:
+        def __init__(self, pdbfile: object) -> None:
+            self.nonstandardResidues: list[object] = []
+            self.missingResidues: dict[object, object] = {}
+            self.missingTerminals: dict[object, object] = {}
+            self.missingAtoms: dict[FakeResidue, list[str]] = {}
+            self.topology = object()
+            self.positions = object()
+
+        def findNonstandardResidues(self) -> None:
+            pass
+
+        def findMissingAtoms(self) -> None:
+            self.missingAtoms = {
+                FakeResidue(
+                    name="HIS" if i == 0 else "LYS",
+                    chain=FakeChain(id="A"),
+                    id=str(i + 1),
+                ): ["CG", "CD", "CE", "NZ"]
+                for i in range(35)
+            }
+
+        def addMissingAtoms(self, seed: int | None = None) -> None:
+            captured_missing["count"] = len(self.missingAtoms)
+            captured_missing["his_only"] = int(
+                all(r.name == "HIS" for r in self.missingAtoms)
+            )
+
+        def addMissingHydrogens(self, pH: float = 7.4) -> None:
+            pass
+
+    fake_pdbfixer = ModuleType("pdbfixer")
+    fake_pdbfixer.PDBFixer = FakeFixer  # type: ignore[attr-defined]
+    fake_openmm = ModuleType("openmm")
+    fake_openmm_app = ModuleType("openmm.app")
+
+    class FakePDBFile:
+        @staticmethod
+        def writeFile(
+            topology: object, positions: object, buf: object, keepIds: bool = True
+        ) -> None:
+            buf.write(  # type: ignore[attr-defined]
+                "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N\nEND\n"
+            )
+
+    fake_openmm_app.PDBFile = FakePDBFile  # type: ignore[attr-defined]
+    fake_openmm.app = fake_openmm_app  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pdbfixer", fake_pdbfixer)
+    monkeypatch.setitem(sys.modules, "openmm", fake_openmm)
+    monkeypatch.setitem(sys.modules, "openmm.app", fake_openmm_app)
+
+    warnings: list[str] = []
+    _, info = receptor_prep._run_pdbfixer_on_pdb_string(
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N\nEND\n",
+        ReceptorPrepOptions(ph=7.4),
+        warnings,
+    )
+    assert info["pdbfixer_skipped_missing_atoms"] is True
+    assert info["added_missing_heavy_atoms"] == 4
+    assert captured_missing == {"count": 1, "his_only": 1}
+    assert any("exceed threshold" in w for w in warnings)

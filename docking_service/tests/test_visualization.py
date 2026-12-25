@@ -138,3 +138,143 @@ def test_build_docking_visualization_b64_handles_empty_and_invalid_inputs() -> N
     assert "lightgreyCarbon" in html
     assert "ROOT" not in html
     assert "BRANCH" not in html
+
+
+def test_glue_atoms_skipped_and_receptor_hydrogens_stripped() -> None:
+    from app.visualization import (
+        _find_pocket_residues_with_icodes,
+        _parse_pdbqt_heavy_coords,
+        _strip_pdb_hydrogens,
+    )
+
+    pdbqt_with_glue = (
+        "MODEL 1\n"
+        "REMARK VINA RESULT: -7.5 0.0 0.0\n"
+        "ROOT\n"
+        "ATOM      1  C1  UNL     1      10.000  10.000  10.000  1.00  0.00    +0.000 CG0\n"
+        "ATOM      2  G0  UNL     1      99.000  99.000  99.000  1.00  0.00    +0.000 G0\n"
+        "ATOM      3  G1  UNL     1      98.000  98.000  98.000  1.00  0.00    +0.000 G1\n"
+        "ENDROOT\n"
+        "ENDMDL\n"
+    )
+    coords = _parse_pdbqt_heavy_coords(pdbqt_with_glue)
+    assert coords == [(10.0, 10.0, 10.0)]
+    pdb = _pdbqt_first_model_to_pdb(pdbqt_with_glue)
+    het_lines = [ln for ln in pdb.splitlines() if ln.startswith("HETATM")]
+    assert len(het_lines) == 1
+    assert het_lines[0][76:78].strip() == "C"
+
+    rec_with_h_and_icode = (
+        "ATOM      1  CA  ALA A   1      10.000  10.000  10.000  1.00 20.00           C\n"
+        "ATOM      2  HA  ALA A   1      10.500  10.000  10.000  1.00 20.00           H\n"
+        "ATOM      3  CA  SER A 100A     11.000  10.000  10.000  1.00 20.00           C\n"
+        "HETATM    4 ZN   ZN  A 301      11.500  10.000  10.000  1.00 20.00          ZN\n"
+        "HETATM    5  P   PTR A 216      12.000  10.000  10.000  1.00 20.00           P\n"
+        "HETATM    6 HG   HG  A 302      50.000  50.000  50.000  1.00 20.00          HG\n"
+        "END\n"
+    )
+    stripped = _strip_pdb_hydrogens(rec_with_h_and_icode)
+    assert " HA " not in stripped
+    assert "HG   HG" in stripped
+
+    plain, icoded = _find_pocket_residues_with_icodes(stripped, [(11.0, 10.0, 10.0)])
+    assert plain == {"A": [1, 216, 301]}
+    assert icoded == [("A", 100, "A")]
+
+
+def test_visualization_renders_icode_metal_spheres_and_hetatm_sticks(
+    monkeypatch,
+) -> None:
+    import json
+    import sys
+    import types
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeViewer:
+        def __init__(self, width: int, height: int) -> None:
+            calls.append(("init", (width, height)))
+
+        def setBackgroundColor(self, color: str) -> None:
+            calls.append(("bg", (color,)))
+
+        def addModel(self, data: str, fmt: str) -> None:
+            calls.append(("addModel", (data, fmt)))
+
+        def setStyle(self, sel: object, style: object) -> None:
+            calls.append(("setStyle", (sel, style)))
+
+        def addStyle(self, sel: object, style: object) -> None:
+            calls.append(("addStyle", (sel, style)))
+
+        def zoomTo(self, sel: object) -> None:
+            calls.append(("zoomTo", (sel,)))
+
+        def zoom(self, factor: float) -> None:
+            calls.append(("zoom", (factor,)))
+
+        def _make_html(self) -> str:
+            return json.dumps(
+                [(name, args) for name, args in calls if name != "addModel"],
+                default=str,
+            )
+
+    fake_py3dmol = types.SimpleNamespace(view=_FakeViewer)
+    monkeypatch.setitem(sys.modules, "py3Dmol", fake_py3dmol)
+
+    rec = (
+        "ATOM      1  CA  ALA A   1      11.000  10.500  10.500  1.00 20.00           C\n"
+        "ATOM      2  HA  ALA A   1      11.100  10.500  10.500  1.00 20.00           H\n"
+        "ATOM      3  CA  SER A 100A     11.200  10.500  10.500  1.00 20.00           C\n"
+        "HETATM    4 ZN   ZN  A 301      11.300  10.500  10.500  1.00 20.00          ZN\n"
+        "HETATM    5  FE  HEM A 500      20.000  20.000  20.000  1.00 20.00          FE\n"
+        "END\n"
+    )
+    b64 = build_docking_visualization_b64(rec, SAMPLE_MULTIMODEL_PDBQT)
+    assert b64 is not None
+
+    # Receptor passed to addModel must have hydrogens stripped
+    rec_model_data = next(args[0] for name, args in calls if name == "addModel")
+    assert isinstance(rec_model_data, str) and " HA " not in rec_model_data
+
+    add_styles = [args for name, args in calls if name == "addStyle"]
+    assert any(
+        sel == {"model": 0, "resi": [1, 301], "chain": "A"} for sel, _ in add_styles
+    )
+    assert any(
+        sel == {"model": 0, "resi": 100, "icode": "A", "chain": "A"}
+        for sel, _ in add_styles
+    )
+    assert not any("rescode" in str(sel) for sel, _ in add_styles)
+    assert any(
+        sel == {"model": 0, "hetflag": True, "resn": ["ZN", "MG", "CA", "FE", "MN"]}
+        and "sphere" in style
+        for sel, style in add_styles
+    )
+    assert any(
+        sel == {"model": 0, "hetflag": True, "resn": ["HEM"]} and "stick" in style
+        for sel, style in add_styles
+    )
+
+
+def test_multifragment_rdkit_mols_combined_in_viewer_model(monkeypatch) -> None:
+    import sys
+    import types
+
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    m1 = Chem.MolFromSmiles("CC")
+    m2 = Chem.MolFromSmiles("CO")
+    AllChem.EmbedMolecule(m1, randomSeed=42)
+    AllChem.EmbedMolecule(m2, randomSeed=42)
+
+    fake_meeko = types.SimpleNamespace(
+        PDBQTMolecule=lambda *_a, **_kw: object(),
+        RDKitMolCreate=types.SimpleNamespace(from_pdbqt_mol=lambda _pmol: [m1, m2]),
+    )
+    monkeypatch.setitem(sys.modules, "meeko", fake_meeko)
+    data, fmt = _docked_pdbqt_to_viewer_model(SAMPLE_MULTIMODEL_PDBQT)
+    assert fmt == "sdf"
+    combined = Chem.MolFromMolBlock(data)
+    assert combined is not None and combined.GetNumAtoms() == 4

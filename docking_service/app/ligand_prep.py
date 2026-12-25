@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -12,7 +13,7 @@ from weakref import WeakValueDictionary
 
 import rdkit
 from rdkit import Chem
-from rdkit.Chem import AllChem
+from rdkit.Chem import AllChem, SaltRemover
 from rdkit.Chem.MolStandardize import rdMolStandardize
 
 from .errors import LigandPrepError
@@ -24,7 +25,6 @@ logger = logging.getLogger(__name__)
 ALLOWED_LIGAND_ATOMIC_NUMS: frozenset[int] = frozenset(
     {
         1,  # H
-        5,  # B
         6,  # C
         7,  # N
         8,  # O
@@ -38,9 +38,42 @@ ALLOWED_LIGAND_ATOMIC_NUMS: frozenset[int] = frozenset(
     }
 )
 
-LIGAND_CACHE_SCHEMA_VERSION = "v3"
+LIGAND_CACHE_SCHEMA_VERSION = "v4"
+_EXTRA_ORGANIC_SALTS_SMARTS = "\n".join(
+    (
+        "O=C([O-,OH])CC(O)(C(=O)[O-,OH])CC(=O)[O-,OH]\tcitrate",
+        "Cc1ccc(S(=O)(=O)[O-,OH])cc1\ttosylate",
+        "O=S(=O)([O-,OH])c1ccccc1\tbesylate",
+        "CS(=O)(=O)[O-,OH]\tmesylate",
+        "O=C([O-,OH])C(O)C(O)C(=O)[O-,OH]\ttartrate",
+        "O=C([O-,OH])C=CC(=O)[O-,OH]\tmaleate_fumarate",
+        "O=C([O-,OH])CCC(=O)[O-,OH]\tsuccinate",
+        "O=C([O-,OH])C(=O)[O-,OH]\toxalate",
+        "FC(F)(F)C(=O)[O-,OH]\ttrifluoroacetate",
+    )
+)
 _cache_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
 _locks_guard = Lock()
+
+
+@functools.lru_cache(maxsize=1)
+def _get_metal_disconnector() -> rdMolStandardize.MetalDisconnector:
+    """Disconnect only alkali/alkaline-earth salt bonds, preserving transition-metal drugs."""
+    disconnector = rdMolStandardize.MetalDisconnector()
+    disconnector.SetMetalNof(Chem.MolFromSmarts("[Li,Na,K,Rb,Cs,Mg,Ca,Ba]~[N,O,F]"))
+    disconnector.SetMetalNon(
+        Chem.MolFromSmarts("[Li,Na,K,Rb,Cs,Mg,Ca,Ba]~[#7,#8,#16,F,Cl,Br,I]")
+    )
+    return disconnector
+
+
+@functools.lru_cache(maxsize=1)
+def _get_salt_remover() -> SaltRemover.SaltRemover:
+    """Return RDKit default SaltRemover extended with pharmaceutical organic counterions."""
+    remover = SaltRemover.SaltRemover()
+    extra = SaltRemover.SaltRemover(defnData=_EXTRA_ORGANIC_SALTS_SMARTS)
+    remover.salts.extend(extra.salts)
+    return remover
 
 
 @dataclass(frozen=True)
@@ -120,13 +153,17 @@ def prepare_ligand_sync(
             "is not applied to ligand titration (use receptor_prep.ph for receptor hydrogens)"
         )
 
-    # Strip counterions / salts deterministically by selecting largest organic fragment
+    # Disconnect covalent alkali/alkaline-earth metal salts (e.g. R-COO-Na) without
+    # stripping transition/heavy metals from organometallic drugs like carboplatin/oxaliplatin.
+    mol = _get_metal_disconnector().Disconnect(mol)
     frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=True)
     if len(frags) > 1:
-        chooser = rdMolStandardize.LargestFragmentChooser(preferOrganic=True)
-        mol = chooser.choose(mol)
+        mol = _get_salt_remover().StripMol(mol, dontRemoveEverything=True)
+        if len(Chem.GetMolFrags(mol)) > 1:
+            chooser = rdMolStandardize.LargestFragmentChooser(preferOrganic=True)
+            mol = chooser.choose(mol)
         input_warnings.append(
-            f"Input SMILES contained {len(frags)} disconnected fragments; retained largest organic fragment"
+            f"Input SMILES contained {len(frags)} disconnected fragments; stripped counterions and retained primary organic fragment"
         )
 
     heavy_atoms = mol.GetNumHeavyAtoms()

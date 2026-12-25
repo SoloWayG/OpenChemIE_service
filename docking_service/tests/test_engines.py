@@ -8,7 +8,6 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
-
 from app.config import Settings
 from app.engines.base import (
     EngineBatchResult,
@@ -288,27 +287,36 @@ async def test_gpu_zero_or_partial(
             else output
         )
 
-    async def execute(backend: Literal["gpu", "auto"]) -> EngineBatchResult:
-        return (
-            await router.execute(
-                backend=backend,
-                receptor_pdbqt=tmp_path / "rec",
-                ligands=ligands,
-                pocket=PocketInfo(
-                    source="explicit_box",
-                    center=(0.0,) * 3,
-                    size=(20.0,) * 3,
-                    grid_points=60**3,
-                ),
-                work_dir=tmp_path,
-                options=EngineRunOptions("vina", 5, 3.0, 42),
-                deadline_monotonic=time.monotonic() + 10,
-            )
-        ).batch_result
+    async def execute(backend: Literal["gpu", "auto"]):
+        return await router.execute(
+            backend=backend,
+            receptor_pdbqt=tmp_path / "rec",
+            ligands=ligands,
+            pocket=PocketInfo(
+                source="explicit_box",
+                center=(0.0,) * 3,
+                size=(20.0,) * 3,
+                grid_points=60**3,
+            ),
+            work_dir=tmp_path,
+            options=EngineRunOptions("vina", 5, 3.0, 42),
+            deadline_monotonic=time.monotonic() + 10,
+        )
 
-    result = await execute("auto")
+    routed = await execute("auto")
+    result = routed.batch_result
     if output == "valid":
-        assert result.outcomes[0].parsed and result.outcomes[1].error
+        assert result.engine_name == "unidock+vina"
+        assert result.outcomes[0].parsed and result.outcomes[1].parsed
+        assert _cpu_indices(cpu) == [1]
+        assert (
+            routed.fallback_reason and "gpu_partial_fallback" in routed.fallback_reason
+        )
+        assert cpu.await_args_list[0].kwargs["out_dir"] == tmp_path / "cpu_fallback_out"
+        # Strict GPU backend must NOT fall back to CPU on partial GPU output
+        cpu.reset_mock()
+        strict = (await execute("gpu")).batch_result
+        assert strict.outcomes[0].parsed and strict.outcomes[1].error
         cpu.assert_not_awaited()
     else:
         assert result.engine_name == "vina"
@@ -1017,3 +1025,76 @@ async def test_stop_drains_inflight_pose_before_failing_pending(
         routed.batch_result.outcomes[i].error_code == "engine_timeout"
         for i in (0, 2, 3)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["recover_once", "short_deadline", "cpu_also_fails"])
+async def test_partial_gpu_fallback_deferral_and_callbacks(
+    tmp_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    router = EngineRouter(tmp_settings)
+    router.capabilities = RouterCapabilities(True, "1", "GPU", None, True, "2", None)
+    ligands = [_sample_ligand(tmp_path, 0), _sample_ligand(tmp_path, 1)]
+    ok0 = _ok_result("unidock", 0).outcomes[0]
+    gpu_partial = EngineBatchResult(
+        "unidock",
+        "1",
+        "balance",
+        None,
+        {
+            0: ok0,
+            1: EngineLigandResult(
+                1,
+                "lig_000001",
+                error="missing output",
+                error_code="engine_missing_pose",
+            ),
+        },
+        gpu_name="GPU",
+    )
+    monkeypatch.setattr(
+        router.gpu_engine, "dock_batch", AsyncMock(return_value=gpu_partial)
+    )
+    cpu = _indexed_cpu(
+        {1: EngineRuntimeError("vina boom")} if case == "cpu_also_fails" else None
+    )
+    monkeypatch.setattr(router.cpu_engine, "dock_batch", cpu)
+
+    finalized: list[tuple[int, bool]] = []
+    routed = await router.execute(
+        backend="auto",
+        receptor_pdbqt=tmp_path / "rec",
+        ligands=ligands,
+        pocket=PocketInfo(
+            source="explicit_box",
+            center=(0.0,) * 3,
+            size=(20.0,) * 3,
+            grid_points=60**3,
+        ),
+        work_dir=tmp_path,
+        options=EngineRunOptions("vina", 5, 3.0, 42),
+        deadline_monotonic=time.monotonic()
+        + (3.0 if case == "short_deadline" else 15.0),
+        on_finalized=lambda i, ok: finalized.append((i, ok)),
+    )
+
+    # Every ligand must be finalized EXACTLY ONCE (no duplicate callbacks from GPU + CPU)
+    assert sorted(i for i, _ in finalized) == [0, 1]
+    assert routed.batch_result.outcomes[0].parsed is not None
+    if case == "recover_once":
+        assert finalized == [(0, True), (1, True)]
+        assert routed.batch_result.outcomes[1].parsed is not None
+        assert routed.batch_result.engine_name == "unidock+vina"
+        assert routed.fallback_reason == "gpu_partial_fallback"
+        assert _cpu_indices(cpu) == [1]
+    elif case == "short_deadline":
+        assert finalized == [(0, True), (1, False)]
+        assert routed.batch_result.outcomes[1].error_code == "engine_missing_pose"
+        cpu.assert_not_awaited()
+    else:
+        assert finalized == [(0, True), (1, False)]
+        assert routed.batch_result.outcomes[1].error_code == "vina_runtime_error"
+        assert _cpu_indices(cpu) == [1]

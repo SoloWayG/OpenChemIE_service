@@ -424,6 +424,8 @@ class DockingOrchestrator:
                                 # Bound each optional render separately so timeout cannot discard poses.
                                 cm.reschedule(None)
 
+                        positive_affinity_count = 0
+                        positive_affinity_best: float | None = None
                         for idx, prep in valid_prepared:
                             eng_item = batch_res.outcomes.get(idx)
                             if eng_item is None or eng_item.parsed is None:
@@ -443,6 +445,11 @@ class DockingOrchestrator:
                                 continue
 
                             parsed = eng_item.parsed
+                            best_aff = parsed.poses[0].affinity
+                            if best_aff > 0.0:
+                                positive_affinity_count += 1
+                                if positive_affinity_best is None:
+                                    positive_affinity_best = best_aff
                             viz_b64 = None
                             if render:
                                 try:
@@ -472,13 +479,26 @@ class DockingOrchestrator:
                                 canonical_smiles=prep.canonical_smiles,
                                 success=True,
                                 affinity=parsed.affinity_map,
-                                best_affinity=parsed.poses[0].affinity,
+                                best_affinity=best_aff,
                                 poses=parsed.poses,
                                 visualization=viz_b64,
                                 docked_pdbqt=parsed.raw_pdbqt
                                 if request.include_pdbqt
                                 else None,
                             )
+
+                        if positive_affinity_count > 0:
+                            if strict_single or len(valid_prepared) == 1:
+                                assert positive_affinity_best is not None
+                                warnings.append(
+                                    f"Top docking pose has positive binding energy ({positive_affinity_best:+.2f} kcal/mol), "
+                                    "indicating steric clash or poor pocket fit"
+                                )
+                            else:
+                                warnings.append(
+                                    f"{positive_affinity_count}/{len(valid_prepared)} docked ligand(s) had positive top binding energy (> 0.0 kcal/mol), "
+                                    "indicating steric clash or poor pocket fit"
+                                )
 
                         if request.include_visualization:
                             timings.visualization = round(

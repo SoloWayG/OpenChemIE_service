@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import base64
+import functools
 import logging
 
 logger = logging.getLogger(__name__)
+
+_GLUE_PSEUDO_ATOM_TYPES: frozenset[str] = frozenset({"G0", "G1", "G2", "G3"})
+_METAL_ION_RESNAMES: list[str] = ["ZN", "MG", "CA", "FE", "MN"]
+_METAL_ION_SET: frozenset[str] = frozenset(_METAL_ION_RESNAMES)
+_NON_H_TWO_LETTER_H_ELEMS: frozenset[str] = frozenset({"HG", "HE", "HF", "HO", "HS"})
 
 _AUTODOCK_TO_ELEMENT: dict[str, str] = {
     "A": "C",
@@ -83,6 +89,26 @@ def _autodock_type_to_element(atom_name: str, ad_type: str) -> str:
     return "C"
 
 
+def _strip_pdb_hydrogens(pdb_text: str) -> str:
+    """Remove hydrogen atoms from receptor PDB text to keep 3Dmol rendering clean."""
+    out: list[str] = []
+    for line in pdb_text.splitlines():
+        if line.startswith(("ATOM  ", "HETATM")):
+            elem = line[76:78].strip().upper() if len(line) >= 78 else ""
+            if elem in ("H", "D"):
+                continue
+            if not elem and len(line) >= 16:
+                raw_name = line[12:16]
+                stripped = raw_name.strip().upper()
+                if not (
+                    not raw_name.startswith(" ")
+                    and stripped[:2] in _NON_H_TWO_LETTER_H_ELEMS
+                ) and stripped.lstrip("0123456789").startswith("H"):
+                    continue
+        out.append(line)
+    return "\n".join(out) + ("\n" if pdb_text.endswith("\n") else "")
+
+
 def _parse_pdbqt_heavy_coords(pdbqt_text: str) -> list[tuple[float, float, float]]:
     """Extract 3D coordinates of heavy (or all) atoms from the first MODEL block."""
     first_model = _extract_first_model_block(pdbqt_text)
@@ -91,17 +117,22 @@ def _parse_pdbqt_heavy_coords(pdbqt_text: str) -> list[tuple[float, float, float
     for line in first_model.splitlines():
         if not line.startswith(("ATOM  ", "HETATM")) or len(line) < 54:
             continue
+        atom_name = line[12:16]
+        ad_type = line[76:].strip() if len(line) > 76 else ""
+        if not ad_type:
+            parts = line[54:].split()
+            ad_type = parts[-1] if parts and parts[-1][0].isalpha() else ""
+        if (
+            ad_type.strip().upper() in _GLUE_PSEUDO_ATOM_TYPES
+            or atom_name.strip().upper() in _GLUE_PSEUDO_ATOM_TYPES
+        ):
+            continue
         try:
             x = float(line[30:38])
             y = float(line[38:46])
             z = float(line[46:54])
         except ValueError:
             continue
-        atom_name = line[12:16]
-        ad_type = line[76:].strip() if len(line) > 76 else ""
-        if not ad_type:
-            parts = line[54:].split()
-            ad_type = parts[-1] if parts and parts[-1][0].isalpha() else ""
         elem = _autodock_type_to_element(atom_name, ad_type)
         all_coords.append((x, y, z))
         if elem != "H":
@@ -109,14 +140,14 @@ def _parse_pdbqt_heavy_coords(pdbqt_text: str) -> list[tuple[float, float, float
     return heavy or all_coords
 
 
-def _find_pocket_residues(
+def _find_pocket_residues_with_icodes(
     receptor_pdb_text: str,
     ligand_coords: list[tuple[float, float, float]],
     cutoff: float = 4.5,
-) -> dict[str, list[int]]:
-    """Find receptor (chain -> sorted resi ints) within cutoff Angstroms of ligand atoms."""
+) -> tuple[dict[str, list[int]], list[tuple[str, int, str]]]:
+    """Find nearby ATOM/HETATM residues split into plain resis and insertion-coded residues."""
     if not ligand_coords:
-        return {}
+        return {}, []
     xs = [c[0] for c in ligand_coords]
     ys = [c[1] for c in ligand_coords]
     zs = [c[2] for c in ligand_coords]
@@ -125,9 +156,10 @@ def _find_pocket_residues(
     min_z, max_z = min(zs) - cutoff, max(zs) + cutoff
     cutoff_sq = cutoff * cutoff
 
-    pocket: dict[str, set[int]] = {}
+    plain: dict[str, set[int]] = {}
+    icoded: set[tuple[str, int, str]] = set()
     for line in receptor_pdb_text.splitlines():
-        if not line.startswith("ATOM  ") or len(line) < 54:
+        if not line.startswith(("ATOM  ", "HETATM")) or len(line) < 54:
             continue
         try:
             x = float(line[30:38])
@@ -143,12 +175,34 @@ def _find_pocket_residues(
         except ValueError:
             continue
         chain = line[21].strip()
+        icode = line[26].strip() if len(line) > 26 else ""
         if any(
             (x - lx) ** 2 + (y - ly) ** 2 + (z - lz) ** 2 <= cutoff_sq
             for lx, ly, lz in ligand_coords
         ):
-            pocket.setdefault(chain, set()).add(resi)
-    return {chain: sorted(resis) for chain, resis in sorted(pocket.items())}
+            if icode:
+                icoded.add((chain, resi, icode))
+            else:
+                plain.setdefault(chain, set()).add(resi)
+    return (
+        {chain: sorted(resis) for chain, resis in sorted(plain.items())},
+        sorted(icoded),
+    )
+
+
+def _find_pocket_residues(
+    receptor_pdb_text: str,
+    ligand_coords: list[tuple[float, float, float]],
+    cutoff: float = 4.5,
+) -> dict[str, list[int]]:
+    """Find receptor (chain -> sorted resi ints) within cutoff Angstroms of ligand atoms."""
+    plain, icoded = _find_pocket_residues_with_icodes(
+        receptor_pdb_text, ligand_coords, cutoff=cutoff
+    )
+    merged: dict[str, set[int]] = {chain: set(resis) for chain, resis in plain.items()}
+    for chain, resi, _ in icoded:
+        merged.setdefault(chain, set()).add(resi)
+    return {chain: sorted(resis) for chain, resis in sorted(merged.items())}
 
 
 def _pdbqt_first_model_to_pdb(pdbqt_text: str) -> str:
@@ -165,6 +219,11 @@ def _pdbqt_first_model_to_pdb(pdbqt_text: str) -> str:
         if not ad_type:
             parts = line[54:].split()
             ad_type = parts[-1] if parts and parts[-1][0].isalpha() else ""
+        if (
+            ad_type.strip().upper() in _GLUE_PSEUDO_ATOM_TYPES
+            or atom_name.strip().upper() in _GLUE_PSEUDO_ATOM_TYPES
+        ):
+            continue
         elem = _autodock_type_to_element(atom_name, ad_type)
         # Preserve standard PDB columns 1-54 (serial..z) and place canonical element in cols 77-78.
         coords = line[30:54]
@@ -199,7 +258,8 @@ def _docked_pdbqt_to_viewer_model(docked_pdbqt_text: str) -> tuple[str, str]:
 
         pmol = PDBQTMolecule(first_model, poses_to_read=1, skip_typing=True)
         rdkit_mols = RDKitMolCreate.from_pdbqt_mol(pmol)
-        mol = next((m for m in rdkit_mols if m is not None), None)
+        valid_mols = [m for m in rdkit_mols if m is not None and m.GetNumAtoms() > 0]
+        mol = functools.reduce(Chem.CombineMols, valid_mols) if valid_mols else None
         if mol is not None and mol.GetNumAtoms() > 0:
             try:
                 display_mol = Chem.RemoveHs(mol)
@@ -232,14 +292,25 @@ def build_docking_visualization_b64(
         if not ligand_data or not ligand_data.strip():
             return None
 
+        receptor_for_viewer = _strip_pdb_hydrogens(receptor_pdb_text)
         ligand_coords = _parse_pdbqt_heavy_coords(docked_pdbqt_text)
-        pocket_residues = _find_pocket_residues(
-            receptor_pdb_text, ligand_coords, cutoff=4.5
+        plain_pocket, icode_pocket = _find_pocket_residues_with_icodes(
+            receptor_for_viewer, ligand_coords, cutoff=4.5
+        )
+        non_ion_het_resns = sorted(
+            {
+                line[17:20].strip().upper()
+                for line in receptor_for_viewer.splitlines()
+                if line.startswith("HETATM")
+                and len(line) >= 20
+                and line[17:20].strip().upper()
+                and line[17:20].strip().upper() not in _METAL_ION_SET
+            }
         )
 
         viewer = py3Dmol.view(width=800, height=540)
         viewer.setBackgroundColor("white")
-        viewer.addModel(receptor_pdb_text, "pdb")
+        viewer.addModel(receptor_for_viewer, "pdb")
         viewer.setStyle(
             {"model": 0},
             {"cartoon": {"color": "spectrum", "opacity": 0.85}},
@@ -252,13 +323,34 @@ def build_docking_visualization_b64(
                 "sphere": {"colorscheme": "cyanCarbon", "scale": 0.25},
             },
         )
-        for chain, resis in pocket_residues.items():
+        for chain, resis in plain_pocket.items():
             sel: dict[str, object] = {"model": 0, "resi": resis}
             if chain:
                 sel["chain"] = chain
             viewer.addStyle(
                 sel,
                 {"stick": {"colorscheme": "lightgreyCarbon", "radius": 0.11}},
+            )
+        for chain, resi, icode in icode_pocket:
+            sel_ic: dict[str, object] = {
+                "model": 0,
+                "resi": resi,
+                "icode": icode,
+            }
+            if chain:
+                sel_ic["chain"] = chain
+            viewer.addStyle(
+                sel_ic,
+                {"stick": {"colorscheme": "lightgreyCarbon", "radius": 0.11}},
+            )
+        viewer.addStyle(
+            {"model": 0, "hetflag": True, "resn": _METAL_ION_RESNAMES},
+            {"sphere": {"colorscheme": "Jmol", "scale": 0.35}},
+        )
+        if non_ion_het_resns:
+            viewer.addStyle(
+                {"model": 0, "hetflag": True, "resn": non_ion_het_resns},
+                {"stick": {"colorscheme": "greenCarbon", "radius": 0.14}},
             )
         viewer.zoomTo({"model": 1})
         viewer.zoom(0.82)

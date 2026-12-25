@@ -13,6 +13,7 @@ import httpx
 import numpy as np
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import JSONResponse
+
 from utils import _clean_molecule_data, _clean_reaction_entities
 
 try:
@@ -45,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_DOCKING_PROXY_TIMEOUT = 210.0
 DEFAULT_OPENCHEMIE_DEVICE = "auto"
+DEFAULT_MAX_UPLOAD_MB = 50.0
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
 PUBLAYNET_HF_REPO = "layoutparser/efficientdet"
 PUBLAYNET_HF_FILENAME = (
     "PubLayNet/tf_efficientdet_d1/publaynet-tf_efficientdet_d1.pth.tar"
@@ -138,7 +141,82 @@ def _maybe_empty_cuda_cache() -> None:
         and _is_cuda_available()
     ):
         with suppress(Exception):
-            torch.cuda.empty_cache()
+            if ":" in active_device and hasattr(torch.cuda, "device"):
+                with torch.cuda.device(active_device):
+                    torch.cuda.empty_cache()
+            else:
+                torch.cuda.empty_cache()
+
+
+class _UploadValidationError(Exception):
+    def __init__(self, status_code: int, message: str, error: str) -> None:
+        super().__init__(error)
+        self.status_code = status_code
+        self.message = message
+        self.error = error
+
+
+def _get_max_upload_bytes() -> int:
+    raw = os.getenv("OPENCHEMIE_MAX_UPLOAD_MB", "").strip()
+    if not raw:
+        return int(DEFAULT_MAX_UPLOAD_MB * 1024 * 1024)
+    try:
+        mb = float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid OPENCHEMIE_MAX_UPLOAD_MB=%r; falling back to %.1f MB",
+            raw,
+            DEFAULT_MAX_UPLOAD_MB,
+        )
+        return int(DEFAULT_MAX_UPLOAD_MB * 1024 * 1024)
+    if not math.isfinite(mb) or mb <= 0:
+        logger.warning(
+            "Non-positive OPENCHEMIE_MAX_UPLOAD_MB=%r; falling back to %.1f MB",
+            raw,
+            DEFAULT_MAX_UPLOAD_MB,
+        )
+        return int(DEFAULT_MAX_UPLOAD_MB * 1024 * 1024)
+    return max(1, int(mb * 1024 * 1024))
+
+
+async def _read_upload_bounded(
+    upload: UploadFile, max_bytes: int | None = None
+) -> bytes:
+    limit = max_bytes if max_bytes is not None else _get_max_upload_bytes()
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(_UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise _UploadValidationError(
+                413,
+                "File too large",
+                f"Uploaded file exceeds maximum allowed size of {limit} bytes",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise _UploadValidationError(
+            400,
+            "Empty file",
+            "Uploaded file is empty (0 bytes)",
+        )
+    return data
+
+
+def _upload_error_response(exc: _UploadValidationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "success": False,
+            "message": exc.message,
+            "data": None,
+            "error": exc.error,
+        },
+    )
 
 
 def load_models() -> None:
@@ -296,11 +374,13 @@ async def extract_reactions_from_pdf(
                 },
             )
 
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(await pdf_file.read())
-            tmp_path = tmp.name
-
+        contents = await _read_upload_bounded(pdf_file)
+        tmp_path: str | None = None
         try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                tmp_path = tmp.name
+                tmp.write(contents)
+
             figure_results = await _infer(
                 openchemie_model.extract_reactions_from_figures_in_pdf, tmp_path
             )
@@ -316,8 +396,9 @@ async def extract_reactions_from_pdf(
                 if len(figure.get("reactions", [])) > 0
             ]
         finally:
-            with suppress(OSError):
-                os.unlink(tmp_path)
+            if tmp_path is not None:
+                with suppress(OSError):
+                    os.unlink(tmp_path)
 
         return JSONResponse(
             status_code=200,
@@ -328,6 +409,8 @@ async def extract_reactions_from_pdf(
                 "error": None,
             },
         )
+    except _UploadValidationError as exc:
+        return _upload_error_response(exc)
     except Exception as exc:
         logger.exception("Error extracting reactions from PDF")
         return JSONResponse(
@@ -347,7 +430,7 @@ async def extract_reactions_from_figure(
 ) -> JSONResponse:
     """Extracts reactions from an image file."""
     try:
-        contents = await image.read()
+        contents = await _read_upload_bounded(image)
         image_array = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
         if image_array is None:
             return JSONResponse(
@@ -382,6 +465,8 @@ async def extract_reactions_from_figure(
                 "error": None,
             },
         )
+    except _UploadValidationError as exc:
+        return _upload_error_response(exc)
     except Exception as exc:
         logger.exception("Error extracting reactions from figure")
         return JSONResponse(
@@ -412,11 +497,13 @@ async def extract_molecules_from_pdf(
                 },
             )
 
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(await pdf_file.read())
-            tmp_path = tmp.name
-
+        contents = await _read_upload_bounded(pdf_file)
+        tmp_path: str | None = None
         try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                tmp_path = tmp.name
+                tmp.write(contents)
+
             figure_results = await _infer(
                 openchemie_model.extract_molecule_corefs_from_figures_in_pdf, tmp_path
             )
@@ -426,8 +513,9 @@ async def extract_molecules_from_pdf(
                     for bbox in figure.get("bboxes", [])
                 ]
         finally:
-            with suppress(OSError):
-                os.unlink(tmp_path)
+            if tmp_path is not None:
+                with suppress(OSError):
+                    os.unlink(tmp_path)
 
         total_molecules = sum(
             len(figure.get("bboxes", [])) for figure in figure_results
@@ -441,6 +529,8 @@ async def extract_molecules_from_pdf(
                 "error": None,
             },
         )
+    except _UploadValidationError as exc:
+        return _upload_error_response(exc)
     except Exception as exc:
         logger.exception("Error extracting molecules from PDF")
         return JSONResponse(
@@ -460,7 +550,7 @@ async def extract_molecules_from_figure(
 ) -> JSONResponse:
     """Extracts molecules with identifiers from an image file."""
     try:
-        contents = await image.read()
+        contents = await _read_upload_bounded(image)
         image_array = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
         if image_array is None:
             return JSONResponse(
@@ -493,6 +583,8 @@ async def extract_molecules_from_figure(
                 "error": None,
             },
         )
+    except _UploadValidationError as exc:
+        return _upload_error_response(exc)
     except Exception as exc:
         logger.exception("Error extracting molecules from figure")
         return JSONResponse(
@@ -508,12 +600,27 @@ async def extract_molecules_from_figure(
 
 @app.post("/convert_image_to_smiles/")
 async def convert_image_to_smiles(
-    image_file: Annotated[UploadFile, File(...)],
+    image_file: Annotated[UploadFile | None, File()] = None,
+    image: Annotated[UploadFile | None, File()] = None,
 ) -> JSONResponse:
     """Convert image to SMILES."""
     try:
-        if not image_file.content_type or not image_file.content_type.startswith(
-            "image/"
+        upload = image_file or image
+        if upload is None:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "success": False,
+                    "message": "Missing image file",
+                    "data": None,
+                    "error": "Provide an image upload in 'image_file' or 'image'",
+                },
+            )
+
+        content_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
+        if content_type and not (
+            content_type.startswith("image/")
+            or content_type == "application/octet-stream"
         ):
             return JSONResponse(
                 status_code=400,
@@ -525,7 +632,7 @@ async def convert_image_to_smiles(
                 },
             )
 
-        contents = await image_file.read()
+        contents = await _read_upload_bounded(upload)
         image_array = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
 
         if image_array is None:
@@ -562,6 +669,8 @@ async def convert_image_to_smiles(
                 "error": None,
             },
         )
+    except _UploadValidationError as exc:
+        return _upload_error_response(exc)
     except Exception as exc:
         logger.exception("Error converting image to SMILES")
         return JSONResponse(

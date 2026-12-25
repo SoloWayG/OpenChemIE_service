@@ -82,7 +82,7 @@ class OpenChemIE:
             ckpt_path: path to checkpoint to use, if None then will use default
         """
         config_path = "lp://efficientdet/PubLayNet/tf_efficientdet_d1"
-        self._pdfparser = lp.AutoLayoutModel(config_path, model_path=ckpt_path, device=self.device.type)
+        self._pdfparser = lp.AutoLayoutModel(config_path, model_path=ckpt_path, device=str(self.device))
     
 
     @property
@@ -136,7 +136,7 @@ class OpenChemIE:
         """
         if ckpt_path is None:
             ckpt_path = snapshot_download(repo_id="amberwang/chemrxnextractor-training-modules")
-        self._chemrxnextractor = ChemRxnExtractor("", None, ckpt_path, self.device.type)
+        self._chemrxnextractor = ChemRxnExtractor("", None, ckpt_path, str(self.device))
 
 
     @property
